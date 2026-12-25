@@ -18,7 +18,7 @@ from PIL import Image, ImageChops
 WANTED = pathlib.Path(__file__).parent / "scene.png"
 # Without a graphics card, only `chrome-headless-shell` with just these flags shows what WebGPU has drawn.
 FLAGS = [
-    "--headless", "--no-sandbox", "--no-first-run", "--window-size=1280,720", "--enable-logging=stderr",
+    "--headless", "--no-sandbox", "--no-first-run", "--window-size=960,540", "--enable-logging=stderr",
     "--disable-component-update", "--disable-background-networking", "--autoplay-policy=no-user-gesture-required",
     "--enable-unsafe-webgpu", "--ignore-gpu-blocklist", "--enable-features=Vulkan", "--disable-vulkan-surface",
     "--use-vulkan=swiftshader", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader",

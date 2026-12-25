@@ -205,5 +205,13 @@ int32 main([]string arguments)
     {
         file = if (arguments.length > 0) arguments[0].clone() else null;
     }
-    return app.run(app.Settings { title = "Alpine", isTest = file != null }, new Scene { pictureFile = file });
+    var settings = app.Settings { title = "Alpine" };
+    if (file != null)
+    {
+        // Small enough for the screens of the computers that run the tests.
+        settings.isTest = true;
+        settings.width = 960;
+        settings.height = 540;
+    }
+    return app.run(settings, new Scene { pictureFile = file });
 }

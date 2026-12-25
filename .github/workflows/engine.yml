@@ -11,8 +11,8 @@ permissions:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  # Both go back to 'main' when their support for the web is merged.
-  TEMPRA_BRANCH: claude/project-thread-6b440u
+  TEMPRA_BRANCH: main
+  # Goes back to 'main' when its support for the web is merged.
   PACKAGES_BRANCH: claude/project-thread-6b440u
 
 jobs:
