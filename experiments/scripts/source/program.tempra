@@ -1,0 +1,147 @@
+// What a checked script consists of. Bytecode and native code are both made from this, so
+// neither has to know anything about names or conversions.
+
+public enum Base
+{
+    Nothing,
+    Int,
+    Float,
+    Bool,
+    Text,
+    Vector2,
+}
+
+public struct Form
+{
+    public Base kind;
+    public bool isList = false;
+}
+
+public enum Operator
+{
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Rest,
+    Equal,
+    Unequal,
+    Less,
+    LessOrEqual,
+    More,
+    MoreOrEqual,
+    And,
+    Or,
+}
+
+public enum Builtin
+{
+    Min,
+    Max,
+    Abs,
+    Floor,
+    Sqrt,
+    Sin,
+    Cos,
+    Length, // Of a vector.
+    Whole, // From a float to an int.
+    Random,
+    Axis,
+    Pressed,
+}
+
+public enum What
+{
+    Int(int32 value),
+    Float(float32 value),
+    Truth(bool value),
+    Text, // The one of the value.
+    Local(usize index),
+    Field(usize index),
+    Step, // The seconds since the last frame.
+    Letter(bool isY),
+    Negative,
+    Not,
+    Both(Operator operation), // Both sides have the same type, or are a vector and a float.
+    Choice,
+    Call(usize function),
+    Builtin(Builtin builtin),
+    Vector,
+    ToFloat,
+    Format, // The parts are of any type but lists.
+    List,
+    Item, // A place with a list, and the index.
+    Count, // Of a list.
+}
+
+public struct Value
+{
+    public Form form;
+    public What what;
+    public string text = "";
+    public List<Value> parts = [];
+    public uint32 line = 0;
+}
+
+public enum Step
+{
+    Declare(usize local, Value value),
+    /// A local, a field, a letter of one of them, or an item.
+    Assign(Value place, Value value),
+    Do(Value call),
+    If(Value condition, List<Step> then, List<Step> otherwise),
+    While(Value condition, List<Step> body),
+    Range(usize local, Value first, Value end, List<Step> body),
+    Add(Value list, Value item),
+    Remove(Value list, Value index),
+    Print(Value text),
+    Send(usize event, List<Value> arguments),
+    Wait(Value seconds),
+    WaitUntil(Value condition),
+    Return(?Value value),
+    Break,
+    Continue,
+}
+
+public struct Local
+{
+    public string name;
+    public Form form;
+    public bool canChange;
+}
+
+/// A function or a handler.
+public struct Function
+{
+    public string name;
+    public uint32 line;
+    public bool isHandler = false;
+    public bool restarts = false;
+    public bool waits = false;
+    public Form result;
+    public usize parameterCount = 0;
+    public List<Local> locals = []; ///< The parameters come first.
+    public List<Step> body = [];
+    public string source = ""; ///< Its text, to see what has changed.
+}
+
+public struct Field
+{
+    public string name;
+    public Form form;
+    public Value start;
+}
+
+public struct Event
+{
+    public string name;
+    public List<Form> forms = [];
+}
+
+public struct Object
+{
+    public string name;
+    public List<Field> fields = [];
+    public List<Event> events = [];
+    public List<Function> functions = [];
+}

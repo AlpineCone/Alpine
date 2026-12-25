@@ -1,0 +1,22 @@
+// Checks that a script loses nothing on its way through nodes: same <script>
+
+import graph;
+import read;
+import std.console;
+import std.files;
+import std.processes;
+import write;
+
+!void main([]string arguments)
+{
+    var file = read.read(try files.readText(arguments[0])) catch (error) panic("{error.describe()}");
+    val text = write.write(file);
+    val again = read.read(text) catch (error) panic("{error.describe()}");
+    val nodes = graph.graphOf(var file);
+    if (write.write(again) != text || write.write(graph.treeOf(nodes)) != text || !graph.isSound(nodes))
+    {
+        console.printLine("the script changed on its way");
+        processes.exit(1);
+    }
+    console.printLine("{text.length} letters are the same after {nodes.boxes.length} nodes");
+}

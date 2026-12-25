@@ -1,0 +1,78 @@
+// Work for the measurement of bytecode and native code.
+object Speed
+{
+    int result = 0;
+    float sum = 0;
+    List<int> numbers = [];
+
+    event fibonacci();
+    event sort();
+    event waves();
+
+    int fib(int n)
+    {
+        return if (n < 2) n else fib(n - 1) + fib(n - 2);
+    }
+
+    on fibonacci()
+    {
+        result = fib(32);
+    }
+
+    // The primes below a million
+    on sort()
+    {
+        numbers = [];
+        for (i in 0..1000000)
+        {
+            numbers.add(1);
+        }
+        result = 0;
+        for (i in 2..1000000)
+        {
+            if (numbers[i] == 1)
+            {
+                result += 1;
+                var next = i + i;
+                while (next < 1000000)
+                {
+                    numbers[next] = 0;
+                    next += i;
+                }
+            }
+        }
+    }
+
+    on waves()
+    {
+        var x = 0.0;
+        var total = 0.0;
+        for (i in 0..3000000)
+        {
+            x = x * 0.999 + 0.5;
+            if (x > 400)
+            {
+                x -= 300;
+            }
+            total += x * step;
+        }
+        sum = total;
+    }
+}
+
+object Mover
+{
+    float speed = 9;
+    Vector2 velocity = Vector2(1, 0.5);
+
+    on update
+    {
+        position += velocity * step;
+        if (position.x > 8 || position.x < -8)
+        {
+            velocity.x = -velocity.x;
+        }
+        position.x += input.axis("walk") * speed * step;
+        position.y = clamp(position.y, -4, 4);
+    }
+}

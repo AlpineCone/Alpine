@@ -1,0 +1,21 @@
+// Writes scripts as Tempra code: export <script> <file>
+
+import check;
+import native;
+import read;
+import std.console;
+import std.files;
+import std.processes;
+
+!void main([]string arguments)
+{
+    val file = read.read(try files.readText(arguments[0])) catch (error) stop(error);
+    val objects = check.check(file) catch (error) stop(error);
+    try files.writeText(arguments[1], native.write(objects.view()));
+}
+
+never stop(read.Error error)
+{
+    console.printErrorLine("{error.describe()}");
+    processes.exit(1);
+}

@@ -1,0 +1,23 @@
+// Something that waits, while the script is changed.
+object Lamp
+{
+    float light = 1;
+    int count = 0;
+    List<int> seen = [];
+
+    on start
+    {
+        for (i in 0..100)
+        {
+            wait 1;
+            count += 1;
+            seen.add(i);
+            print("tick {i}");
+        }
+    }
+
+    on update
+    {
+        light = light * 0.5;
+    }
+}

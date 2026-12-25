@@ -1,0 +1,1119 @@
+// Writes a checked script as Tempra code. Functions and handlers that never wait become plain
+// functions. A handler that waits becomes blocks between which it can stop, made from its
+// bytecode.
+
+import code;
+import program;
+
+struct Page
+{
+    string text = "";
+    usize depth = 0;
+    usize names = 0; ///< For values that need a name.
+
+    void line(Format words) var
+    {
+        for (_ in 0..depth)
+        {
+            text.append("    ");
+        }
+        words.writeTo(&var text);
+        text.append("\n");
+    }
+
+    void open() var
+    {
+        line("{{");
+        depth += 1;
+    }
+
+    void close(str end = "") var
+    {
+        depth -= 1;
+        line("}}{end}");
+    }
+
+    string newName() var
+    {
+        names += 1;
+        return "t{names}";
+    }
+}
+
+/// The whole file for some scripts.
+public string write([]program.Object objects)
+{
+    var page = Page {};
+    for (object in objects)
+    {
+        val script = code.compile(object);
+        Writer { object = &object, script = &script }.whole(var page);
+    }
+    page.line("");
+    page.line("/// All scripts, in the order of the file.");
+    page.line("public List<own *world.Script> scripts()");
+    page.open();
+    page.line("var List<own *world.Script> result = [];");
+    for (object in objects)
+    {
+        page.line("result.add(new {object.name}());");
+    }
+    page.line("return result;");
+    page.close();
+    val head = "// Made from scripts. A change here is lost when they change.\n\n";
+    return "{head}{if (page.text.contains("math.")) "import std.math;\n" else ""}import world;\n{page.text}";
+}
+
+string typeOf(program.Form form)
+{
+    val name = switch (form.kind)
+    {
+        .Nothing => "void",
+        .Int => "int32",
+        .Float => "float32",
+        .Bool => "bool",
+        .Text => "string",
+        .Vector2 => "world.Vector2",
+    };
+    return if (form.isList) "List<{name}>" else string(name);
+}
+
+/// A value of this type to begin with.
+str emptyOf(program.Form form)
+{
+    return if (form.isList) "[]" else switch (form.kind)
+    {
+        .Text => "\"\"",
+        .Bool => "false",
+        .Vector2 => "world.Vector2 {{}}",
+        else => "0",
+    };
+}
+
+string quoted(str text)
+{
+    var string result = "\"";
+    for (each in text.characters())
+    {
+        switch (each)
+        {
+            '\n' => result.append("\\n"),
+            '\t' => result.append("\\t"),
+            '"' => result.append("\\\""),
+            '\\' => result.append("\\\\"),
+            '{' => result.append("{{{{"),
+            '}' => result.append("}}}}"),
+            else => result.appendCharacter(each),
+        }
+    }
+    result.append("\"");
+    return result;
+}
+
+/// Whether it needs lines of its own before it can stand in a line.
+bool hasSteps(program.Value value)
+{
+    return switch (value.what)
+    {
+        .Call(_), .Format => true,
+        else => value.parts.any((part) => hasSteps(part)),
+    };
+}
+
+/// Whether nothing in it says how large its numbers are.
+bool isUntyped(program.Value value)
+{
+    return switch (value.what)
+    {
+        .Int(_), .Float(_) => true,
+        .ToFloat => isWhole(value.parts[0]),
+        .Negative => isUntyped(value.parts[0]),
+        else => false,
+    };
+}
+
+/// Whether it is a whole number as it was written.
+bool isWhole(program.Value value)
+{
+    return switch (value.what)
+    {
+        .Int(_) => true,
+        else => false,
+    };
+}
+
+string typed(program.Value value, str text)
+{
+    return if (isUntyped(value)) "cast<{typeOf(value.form)}>({text})" else string(text);
+}
+
+bool isSimple(program.Value value)
+{
+    return switch (value.what)
+    {
+        .Int(_), .Float(_), .Truth(_), .Text, .Local(_), .Step => true,
+        else => false,
+    };
+}
+
+ref struct Writer
+{
+    *program.Object object;
+    *code.Script script;
+
+    void whole(var Page page)
+    {
+        val name = object.name.view();
+        for (i, function in object.functions)
+        {
+            if (function.waits)
+            {
+                page.line("");
+                page.line("/// The handler '{function.name}' while it waits.");
+                page.line("struct {name}Waiting{i}");
+                page.open();
+                page.line("uint32 task;");
+                page.line("usize next = 0;");
+                page.line("[{script.codes[i].sizes[0]}]uint64 words = [0; {script.codes[i].sizes[0]}];");
+                page.line("world.Registers rest = world.Registers {{}};");
+                page.close();
+            }
+        }
+        page.line("");
+        page.line("public struct {name} : world.Script");
+        page.open();
+        for (field in object.fields)
+        {
+            page.line("{typeOf(field.form)} {field.name}_;");
+        }
+        for (i, function in object.functions)
+        {
+            if (function.waits)
+            {
+                page.line("List<{name}Waiting{i}> waiting{i} = [];");
+            }
+        }
+        page.line("List<world.HandlerInfo> handlers_ = [];");
+        page.line("");
+        page.line("public this()");
+        page.open();
+        page.line("handlers_ = [];");
+        for (function in object.functions)
+        {
+            if (function.isHandler)
+            {
+                page.line("handlers_.add(world.HandlerInfo {{ name = \"{function.name}\", restarts = {function.restarts} }});");
+            }
+        }
+        for (field in object.fields)
+        {
+            val start = value(var page, field.start);
+            page.line("{field.name}_ = {if (field.form == program.Form { kind = .Text }) string("string({start})") else start.clone()};");
+        }
+        for (i, function in object.functions)
+        {
+            if (function.waits)
+            {
+                page.line("waiting{i} = [];");
+            }
+        }
+        page.close();
+        entries(var page);
+        for (i, function in object.functions)
+        {
+            page.line("");
+            page.names = 0;
+            if (function.waits)
+            {
+                blocks(var page, i);
+            }
+            else
+            {
+                plain(var page, i, function);
+            }
+        }
+        page.close();
+    }
+
+    // -------------------------------------------------------- the way in and out
+
+    void entries(var Page page)
+    {
+        page.line("");
+        page.line("public []world.HandlerInfo handlers()");
+        page.open();
+        page.line("return handlers_.view();");
+        page.close();
+        page.line("");
+        page.line("public world.Mistake!world.Outcome begin(var world.World world_, uint32 task, usize handler, []world.Argument arguments) var");
+        page.open();
+        page.line("switch (handler)");
+        page.open();
+        var usize number = 0;
+        for (i, function in object.functions)
+        {
+            if (!function.isHandler)
+            {
+                continue;
+            }
+            page.line("{number} =>");
+            page.open();
+            number += 1;
+            if (function.waits)
+            {
+                val sizes = &script.codes[i].sizes;
+                page.line("var it = {object.name}Waiting{i} {{ task = task }};");
+                page.line("it.rest.need([0, {sizes[1]}, {sizes[2]}, {sizes[3]}]);");
+                var words = 0;
+                var texts = 0;
+                for (k in 0..function.parameterCount)
+                {
+                    if (function.locals[k].form.kind == .Text)
+                    {
+                        page.line("it.rest.texts[{texts}] = world.textIn(arguments[{k}]);");
+                        texts += 1;
+                    }
+                    else
+                    {
+                        page.line("it.words[{words}] = world.wordIn(arguments[{k}]);");
+                        words += 1;
+                    }
+                }
+                page.line("return try go{i}(var world_, it);");
+            }
+            else
+            {
+                var string given = "";
+                for (k in 0..function.parameterCount)
+                {
+                    given.append(string(", {if (function.locals[k].form.kind == .Text) string("world.textIn(arguments[{k}])") else fromWord("world.wordIn(arguments[{k}])", function.locals[k].form.kind)}"));
+                }
+                page.line("try {function.name.replace(".", "_")}_{i}(var world_{given});");
+                page.line("return .Done;");
+            }
+            page.close();
+        }
+        page.line("else => return .Done,");
+        page.close();
+        page.close();
+        page.line("");
+        page.line("public world.Mistake!world.Outcome resume(var world.World world_, uint32 task) var");
+        page.open();
+        for (i, function in object.functions)
+        {
+            if (function.waits)
+            {
+                page.line("val place{i} = waiting{i}.findWhere((each) => each.task == task);");
+                page.line("if (place{i} != null)");
+                page.open();
+                page.line("return try go{i}(var world_, waiting{i}.removeAt(place{i}));");
+                page.close();
+            }
+        }
+        page.line("panic(\"nothing waits with this number\");");
+        page.close();
+        page.line("");
+        page.line("public void drop(uint32 task) var");
+        page.open();
+        for (i, function in object.functions)
+        {
+            if (function.waits)
+            {
+                page.line("waiting{i}.removeWhere((each) => each.task == task);");
+            }
+        }
+        page.close();
+        page.line("");
+        page.line("public string fields()");
+        page.open();
+        page.line("var string text = \"\";");
+        for (field in object.fields)
+        {
+            page.line("text.append(\"{field.name}=\");");
+            val item = if (field.form.isList) string("each") else string("this.{field.name}_");
+            if (field.form.isList)
+            {
+                page.line("for (each in {field.name}_)");
+                page.open();
+            }
+            page.line("{appendTo("text", item, field.form.kind)}");
+            if (field.form.isList)
+            {
+                page.line("text.append(\",\");");
+                page.close();
+            }
+            page.line("text.append(\" \");");
+        }
+        page.line("return text;");
+        page.close();
+    }
+
+    string appendTo(str text, str item, program.Base kind)
+    {
+        return switch (kind)
+        {
+            .Int => "world.writeInt(var {text}, {item});",
+            .Float => "world.writeFloat(var {text}, {item});",
+            .Bool => "world.writeBool(var {text}, {item});",
+            .Vector2 => "world.writeVector(var {text}, {item});",
+            else => "{text}.append({item});",
+        };
+    }
+
+    string fromWord(str word, program.Base kind)
+    {
+        return switch (kind)
+        {
+            .Int => "world.intOf({word})",
+            .Float => "world.floatOf({word})",
+            .Bool => "({word} != 0)",
+            else => "world.vectorOf({word})",
+        };
+    }
+
+    string toWord(str value_, program.Base kind)
+    {
+        return switch (kind)
+        {
+            .Int => "world.wordOfInt({value_})",
+            .Float => "world.wordOfFloat({value_})",
+            .Bool => "world.wordOfBool({value_})",
+            else => "world.wordOfVector({value_})",
+        };
+    }
+
+    // -------------------------------------------------------- plain functions
+
+    void plain(var Page page, usize index, program.Function function)
+    {
+        var string parameters = "";
+        for (i in 0..function.parameterCount)
+        {
+            val local = &function.locals[i];
+            parameters.append(string(", {if (local.form.kind == .Text) "own " else ""}{typeOf(local.form)} {local.name}_{i}"));
+        }
+        page.line("world.Mistake!{typeOf(function.result)} {function.name.replace(".", "_")}_{index}(var world.World world_{parameters}) var");
+        val body = Plain { writer = &this, function = &function };
+        page.open();
+        body.steps(var page, function.body);
+        page.close();
+    }
+
+    string value(var Page page, program.Value given)
+    {
+        val nobody = program.Function { name = "", line = 0, result = program.Form { kind = .Nothing } };
+        return Plain { writer = &this, function = &nobody }.value(var page, given);
+    }
+
+    // ------------------------------------------------ handlers that can wait
+
+    void blocks(var Page page, usize index)
+    {
+        val made = &script.codes[index];
+        // A block begins where a jump leads to, and where the handler goes on after it has waited.
+        var List<bool> begins = [];
+        for (_ in 0..=made.instructions.length)
+        {
+            begins.add(false);
+        }
+        begins[0] = true;
+        for (i, it in made.instructions)
+        {
+            switch (it.op)
+            {
+                .Jump, .JumpIfTrue, .JumpIfFalse, .JumpUnlessLess, .CountUp =>
+                {
+                    begins[it.c] = true;
+                    begins[i + 1] = true;
+                }
+                .Sleep, .NextFrame => begins[i + 1] = true,
+                else =>
+                {
+                }
+            }
+        }
+        page.line("world.Mistake!world.Outcome go{index}(var world.World world_, own {object.name}Waiting{index} given) var");
+        page.open();
+        page.line("var it = given;");
+        for (i, constant in made.constants)
+        {
+            page.line("it.words[{made.argumentWords + i}] = {constant};");
+        }
+        page.line("while (true)");
+        page.open();
+        page.line("switch (it.next)");
+        page.open();
+        var isOpen = false;
+        for (i in 0..made.instructions.length)
+        {
+            if (begins[i])
+            {
+                if (isOpen)
+                {
+                    page.line("it.next = {i};");
+                    page.close();
+                }
+                page.line("{i} =>");
+                page.open();
+                isOpen = true;
+            }
+            else if (!isOpen)
+            {
+                continue; // Nothing leads here.
+            }
+            isOpen = instruction(var page, index, i);
+        }
+        page.line("else => panic(\"there is no such block\"),");
+        page.close();
+        page.close();
+        page.close();
+    }
+
+    /// False if nothing can follow in this block. It is closed then.
+    bool instruction(var Page page, usize index, usize place)
+    {
+        val made = &script.codes[index];
+        val it = made.instructions[place];
+        val line = made.lines[place];
+        val a = "it.words[{it.a}]";
+        val b = "it.words[{it.b}]";
+        val c = "it.words[{it.c}]";
+        val op = it.op;
+        switch (op)
+        {
+            .Move => page.line("{a} = {b};"),
+            .GetField => page.line("{a} = {toWord(fieldAt(.Words, it.b), kindAt(it.b))};"),
+            .SetField => page.line("{fieldAt(.Words, it.a)} = {fromWord(b, kindAt(it.a))};"),
+            .GetStep => page.line("{a} = {toWord("world_.step", .Float)};"),
+            .AddInt, .SubtractInt, .MultiplyInt =>
+            {
+                val sign = if (op == .AddInt) "+%" else if (op == .SubtractInt) "-%" else "*%";
+                page.line("{a} = {toWord("{fromWord(b, .Int)} {sign} {fromWord(c, .Int)}", .Int)};");
+            }
+            .DivideInt, .RestInt =>
+            {
+                val name = if (op == .DivideInt) "divide" else "rest";
+                page.line("{a} = {toWord("try world.{name}({fromWord(b, .Int)}, {fromWord(c, .Int)}, {line})", .Int)};");
+            }
+            .NegativeInt => page.line("{a} = {toWord("0 -% {fromWord(b, .Int)}", .Int)};"),
+            .AddFloat, .SubtractFloat, .MultiplyFloat, .DivideFloat =>
+            {
+                val sign = if (op == .AddFloat) "+" else if (op == .SubtractFloat) "-" else if (op == .MultiplyFloat) "*" else "/";
+                page.line("{a} = {toWord("{fromWord(b, .Float)} {sign} {fromWord(c, .Float)}", .Float)};");
+            }
+            .NegativeFloat => page.line("{a} = {toWord("-{fromWord(b, .Float)}", .Float)};"),
+            .AddVector, .SubtractVector =>
+            {
+                page.line("{a} = {toWord("{fromWord(b, .Vector2)} {if (op == .AddVector) "+" else "-"} {fromWord(c, .Vector2)}", .Vector2)};");
+            }
+            .MultiplyVector => page.line("{a} = {toWord("{fromWord(b, .Vector2)} * {fromWord(c, .Float)}", .Vector2)};"),
+            .NegativeVector => page.line("{a} = {toWord("world.negative({fromWord(b, .Vector2)})", .Vector2)};"),
+            .Not => page.line("{a} = {b} ^ 1;"),
+            .EqualWord => page.line("{a} = {toWord("{b} == {c}", .Bool)};"),
+            .LessInt => page.line("{a} = {toWord("{fromWord(b, .Int)} < {fromWord(c, .Int)}", .Bool)};"),
+            .LessOrEqualInt => page.line("{a} = {toWord("{fromWord(b, .Int)} <= {fromWord(c, .Int)}", .Bool)};"),
+            .EqualFloat => page.line("{a} = {toWord("{fromWord(b, .Float)} == {fromWord(c, .Float)}", .Bool)};"),
+            .LessFloat => page.line("{a} = {toWord("{fromWord(b, .Float)} < {fromWord(c, .Float)}", .Bool)};"),
+            .LessOrEqualFloat => page.line("{a} = {toWord("{fromWord(b, .Float)} <= {fromWord(c, .Float)}", .Bool)};"),
+            .EqualVector => page.line("{a} = {toWord("{fromWord(b, .Vector2)} == {fromWord(c, .Vector2)}", .Bool)};"),
+            .EqualText => page.line("{a} = {toWord("{textAt(index, it.b)} == {textAt(index, it.c)}", .Bool)};"),
+            .ToFloat => page.line("{a} = {toWord("cast<float32>({fromWord(b, .Int)})", .Float)};"),
+            .Whole => page.line("{a} = {toWord("world.whole({fromWord(b, .Float)})", .Int)};"),
+            .GetX, .GetY => page.line("{a} = {toWord("{fromWord(b, .Vector2)}.{if (op == .GetX) "x" else "y"}", .Float)};"),
+            .SetX => page.line("{a} = {toWord("world.Vector2 {{ x = {fromWord(b, .Float)}, y = {fromWord(a, .Vector2)}.y }}", .Vector2)};"),
+            .SetY => page.line("{a} = {toWord("world.Vector2 {{ x = {fromWord(a, .Vector2)}.x, y = {fromWord(b, .Float)} }}", .Vector2)};"),
+            .MakeVector => page.line("{a} = {toWord("world.Vector2 {{ x = {fromWord(b, .Float)}, y = {fromWord(c, .Float)} }}", .Vector2)};"),
+            .MinInt, .MaxInt => page.line("{a} = {toWord("{if (op == .MinInt) "min" else "max"}({fromWord(b, .Int)}, {fromWord(c, .Int)})", .Int)};"),
+            .MinFloat, .MaxFloat =>
+            {
+                page.line("{a} = {toWord("world.{if (op == .MinFloat) "smaller" else "larger"}({fromWord(b, .Float)}, {fromWord(c, .Float)})", .Float)};");
+            }
+            .Abs, .Floor, .Sqrt, .Sin, .Cos =>
+            {
+                val name = if (op == .Abs) "abs" else if (op == .Floor) "math.floor" else if (op == .Sqrt) "math.sqrt" else if (op == .Sin) "math.sin" else "math.cos";
+                page.line("{a} = {toWord("{name}({fromWord(b, .Float)})", .Float)};");
+            }
+            .Length => page.line("{a} = {toWord("world.lengthOf({fromWord(b, .Vector2)})", .Float)};"),
+            .Random => page.line("{a} = {toWord("world_.randomBetween({fromWord(b, .Float)}, {fromWord(c, .Float)})", .Float)};"),
+            .Axis => page.line("{a} = {toWord("world_.axis({textAt(index, it.b)})", .Float)};"),
+            .Pressed => page.line("{a} = {toWord("world_.axis({textAt(index, it.b)}) != 0", .Bool)};"),
+            .Jump =>
+            {
+                page.line("it.next = {it.c};");
+                page.close();
+                return false;
+            }
+            .JumpIfTrue, .JumpIfFalse, .JumpUnlessLess =>
+            {
+                val condition = if (op == .JumpIfTrue) string("{a} != 0") else if (op == .JumpIfFalse) string("{a} == 0") else string("{fromWord(a, .Int)} >= {fromWord(b, .Int)}");
+                page.line("it.next = if ({condition}) {it.c} else {place + 1};");
+                page.close();
+                return false;
+            }
+            .CountUp =>
+            {
+                page.line("{a} = {toWord("{fromWord(a, .Int)} +% 1", .Int)};");
+                page.line("it.next = if ({fromWord(a, .Int)} < {fromWord(b, .Int)}) {it.c} else {place + 1};");
+                page.close();
+                return false;
+            }
+            .MoveText => page.line("{textAt(index, it.a)} = string({textAt(index, it.b)});"),
+            .ClearText => page.line("{textAt(index, it.a)}.clear();"),
+            .AppendText =>
+            {
+                val name = page.newName();
+                page.line("val {name} = string({textAt(index, it.b)});");
+                page.line("{textAt(index, it.a)}.append({name});");
+            }
+            .AppendInt => page.line("{appendTo(textAt(index, it.a), fromWord(b, .Int), .Int)}"),
+            .AppendFloat => page.line("{appendTo(textAt(index, it.a), fromWord(b, .Float), .Float)}"),
+            .AppendBool => page.line("{appendTo(textAt(index, it.a), fromWord(b, .Bool), .Bool)}"),
+            .AppendVector => page.line("{appendTo(textAt(index, it.a), fromWord(b, .Vector2), .Vector2)}"),
+            .Return =>
+            {
+                page.line("return .Done;");
+                page.close();
+                return false;
+            }
+            .Print => page.line("world_.show({textAt(index, it.a)});"),
+            .Sleep, .NextFrame =>
+            {
+                page.line("it.next = {place + 1};");
+                if (op == .Sleep)
+                {
+                    page.line("val seconds = {fromWord(a, .Float)};");
+                }
+                page.line("waiting{index}.add(it);");
+                page.line("return {if (op == .Sleep) ".Sleep(seconds)" else ".NextFrame"};");
+                page.close();
+                return false;
+            }
+            .Call => callFrom(var page, it, line),
+            .Send =>
+            {
+                val event = &script.events[it.a];
+                var string arguments = "";
+                var word = it.b;
+                var text = it.c;
+                for (form in event.forms)
+                {
+                    arguments.append(if (arguments.isEmpty) "" else ", ");
+                    if (form.kind == .Text)
+                    {
+                        arguments.append(string(".Text({textAt(index, text)}.clone())"));
+                        text += 1;
+                    }
+                    else
+                    {
+                        arguments.append(string(".{caseOf(form.kind)}({fromWord("it.words[{word}]", form.kind)})"));
+                        word += 1;
+                    }
+                }
+                page.line("world_.send(\"{event.name}\", [{arguments}]);");
+            }
+            else => onList(var page, index, it, line),
+        }
+        return true;
+    }
+
+    str caseOf(program.Base kind)
+    {
+        return switch (kind)
+        {
+            .Int => "Int",
+            .Float => "Float",
+            .Bool => "Bool",
+            .Text => "Text",
+            else => "Vector2",
+        };
+    }
+
+    void callFrom(var Page page, code.Instruction it, uint32 line)
+    {
+        val function = &object.functions[it.a];
+        var string arguments = "";
+        var word = it.b;
+        var text = it.c;
+        for (i in 0..function.parameterCount)
+        {
+            val kind = function.locals[i].form.kind;
+            if (kind == .Text)
+            {
+                arguments.append(string(", it.rest.texts[{text}].clone()"));
+                text += 1;
+            }
+            else
+            {
+                arguments.append(string(", {fromWord("it.words[{word}]", kind)}"));
+                word += 1;
+            }
+        }
+        page.line("try world_.enter({line});");
+        val called = "try {function.name}_{it.a}(var world_{arguments})";
+        switch (function.result.kind)
+        {
+            .Nothing => page.line("{called};"),
+            .Text => page.line("it.rest.texts[{it.c}] = {called};"),
+            else => page.line("it.words[{it.b}] = {toWord(called, function.result.kind)};"),
+        }
+        page.line("world_.leave();");
+    }
+
+    void onList(var Page page, usize index, code.Instruction it, uint32 line)
+    {
+        val op = it.op;
+        val isText = switch (op)
+        {
+            .MoveTexts, .ClearTexts, .AddText, .GetText, .SetText, .RemoveText, .CountTexts => true,
+            else => false,
+        };
+        val bank = if (isText) code.Bank.TextLists else code.Bank.WordLists;
+        val a = listAt(bank, it.a);
+        val b = listAt(bank, it.b);
+        switch (op)
+        {
+            .MoveTexts => page.line("{a} = world.copyOfTexts({b});"),
+            .MoveWords =>
+            {
+                val from = kindOfList(bank, it.b);
+                val to = kindOfList(bank, it.a);
+                if (from == null && to == null)
+                {
+                    page.line("{a} = world.copyOfList({b});");
+                    return;
+                }
+                // The items of fields have their own types, and those of registers are words.
+                page.line("var List<{if (to == null) string("uint64") else typeOf(program.Form { kind = to })}> copy = [];");
+                page.line("for (each in {b})");
+                page.open();
+                val word = if (from == null) string("each") else toWord("each", from);
+                page.line("copy.add({if (to == null) word.clone() else fromWord(word, to)});");
+                page.close();
+                page.line("{a} = copy;");
+            }
+            .ClearTexts, .ClearWords => page.line("{a}.clear();"),
+            .AddText =>
+            {
+                page.line("{a}.add(string({textAt(index, it.b)}));");
+            }
+            .AddWord => page.line("{a}.add({asItem(bank, it.a, "it.words[{it.b}]")});"),
+            .GetText => page.line("{textAt(index, it.a)} = {b}[try world.placeIn({fromWord("it.words[{it.c}]", .Int)}, {b}.length, {line})].clone();"),
+            .GetWord =>
+            {
+                val kind = kindOfList(bank, it.b);
+                val given = "{b}[try world.placeIn({fromWord("it.words[{it.c}]", .Int)}, {b}.length, {line})]";
+                page.line("it.words[{it.a}] = {if (kind == null) given.clone() else toWord(given, kind)};");
+            }
+            .SetText, .SetWord =>
+            {
+                val given = if (isText) string("string({textAt(index, it.c)})") else asItem(bank, it.a, "it.words[{it.c}]");
+                val name = page.newName();
+                page.line("val {name} = try world.placeIn({fromWord("it.words[{it.b}]", .Int)}, {a}.length, {line});");
+                page.line("{a}[{name}] = {given};");
+            }
+            .RemoveText, .RemoveWord =>
+            {
+                val name = page.newName();
+                page.line("val {name} = try world.placeIn({fromWord("it.words[{it.b}]", .Int)}, {a}.length, {line});");
+                page.line("_ = {a}.removeAt({name});");
+            }
+            else => page.line("it.words[{it.a}] = {toWord("cast<int32>({b}.length)", .Int)};"),
+        }
+    }
+
+    /// A word as an item of this list.
+    string asItem(code.Bank bank, uint16 operand, str word)
+    {
+        val kind = kindOfList(bank, operand);
+        return if (kind == null) string(word) else fromWord(word, kind);
+    }
+
+    *code.Field fieldOf(code.Bank bank, usize index)
+    {
+        val place = script.fields.findWhere((each) => code.bankOf(each.form) == bank && each.index == index) ?? panic("there is no such field");
+        return &script.fields[place];
+    }
+
+    string fieldAt(code.Bank bank, usize index)
+    {
+        return "this.{fieldOf(bank, index).name}_";
+    }
+
+    program.Base kindAt(uint16 index)
+    {
+        return fieldOf(.Words, index).form.kind;
+    }
+
+    /// Null for a list in a register.
+    ?program.Base kindOfList(code.Bank bank, uint16 operand)
+    {
+        return if (operand & code.fieldBit != 0) fieldOf(bank, operand & 0x7fff).form.kind else null;
+    }
+
+    string listAt(code.Bank bank, uint16 operand)
+    {
+        if (operand & code.fieldBit != 0)
+        {
+            return fieldAt(bank, operand & 0x7fff);
+        }
+        return "it.rest.{if (bank == .TextLists) "textLists" else "wordLists"}[{operand}]";
+    }
+
+    string textAt(usize function, uint16 operand)
+    {
+        if (operand & code.fieldBit != 0)
+        {
+            return fieldAt(.Texts, operand & 0x7fff);
+        }
+        return if (operand & code.constantBit != 0) quoted(script.codes[function].texts[operand & 0x3fff]) else "it.rest.texts[{operand}]";
+    }
+}
+
+/// Writes the code of one function that never waits.
+ref struct Plain
+{
+    *Writer writer;
+    *program.Function function;
+
+    string nameOf(usize local)
+    {
+        return "{function.locals[local].name}_{local}";
+    }
+
+    void steps(var Page page, []program.Step given)
+    {
+        for (each in given)
+        {
+            step(var page, each);
+        }
+    }
+
+    void inside(var Page page, []program.Step given)
+    {
+        page.open();
+        steps(var page, given);
+        page.close();
+    }
+
+    void step(var Page page, program.Step given)
+    {
+        switch (given)
+        {
+            .Declare(local, first) =>
+            {
+                val start = if (first.what == .List && first.parts.isEmpty) string("[]") else owned(var page, first);
+                page.line("{if (function.locals[local].canChange) "var " else ""}{typeOf(function.locals[local].form)} {nameOf(local)} = {start};");
+            }
+            .Assign(place, new_) => assign(var page, place, new_),
+            .Do(called) =>
+            {
+                val result = value(var page, called);
+                if (!result.isEmpty)
+                {
+                    page.line("_ = {result};");
+                }
+            }
+            .If(condition, then, otherwise) =>
+            {
+                page.line("if ({value(var page, condition)})");
+                inside(var page, then);
+                if (!otherwise.isEmpty)
+                {
+                    page.line("else");
+                    inside(var page, otherwise);
+                }
+            }
+            .While(condition, body) =>
+            {
+                if (hasSteps(condition))
+                {
+                    page.line("while (true)");
+                    page.open();
+                    page.line("if (!({value(var page, condition)}))");
+                    page.open();
+                    page.line("break;");
+                    page.close();
+                    steps(var page, body);
+                    page.close();
+                }
+                else
+                {
+                    page.line("while ({value(var page, condition)})");
+                    inside(var page, body);
+                }
+            }
+            .Range(local, first, end, body) =>
+            {
+                val from = kept(var page, first);
+                val to = kept(var page, end);
+                page.line("for ({nameOf(local)} in {from}..world.endOf({from}, {to}))");
+                inside(var page, body);
+            }
+            .Add(list, item) =>
+            {
+                val new_ = kept(var page, item);
+                page.line("{value(var page, list)}.add({new_});");
+            }
+            .Remove(list, index) =>
+            {
+                val name = page.newName();
+                val given_ = value(var page, index);
+                page.line("val {name} = try world.placeIn({given_}, {value(var page, list)}.length, {index.line});");
+                page.line("_ = {value(var page, list)}.removeAt({name});");
+            }
+            .Print(text) => page.line("world_.show({value(var page, text)});"),
+            .Send(event, arguments) =>
+            {
+                var List<string> parts = [];
+                for (each in arguments)
+                {
+                    parts.add("world.Argument.{writer.caseOf(each.form.kind)}({kept(var page, each)})");
+                }
+                page.line("world_.send(\"{writer.object.events[event].name}\", [{parts.join(", ")}]);");
+            }
+            .Return(result) =>
+            {
+                if (result == null)
+                {
+                    page.line("return;");
+                }
+                else
+                {
+                    page.line("return {owned(var page, result)};");
+                }
+            }
+            .Break => page.line("break;"),
+            .Continue => page.line("continue;"),
+            .Wait(_) => panic("this does not wait"),
+            .WaitUntil(_) => panic("this does not wait"),
+        }
+    }
+
+    void assign(var Page page, program.Value place, program.Value given)
+    {
+        val item = if (place.what == .Item) &place else if (!place.parts.isEmpty && place.parts[0].what == .Item) &place.parts[0] else null;
+        if (item == null)
+        {
+            val new_ = owned(var page, given);
+            page.line("{value(var page, place)} = {new_};");
+            return;
+        }
+        // First the index, then the value, and only then a look at whether the item exists.
+        val index = kept(var page, item.parts[1]);
+        val new_ = kept(var page, given);
+        val name = page.newName();
+        val list = value(var page, item.parts[0]);
+        page.line("val {name} = try world.placeIn({index}, {list}.length, {given.line});");
+        val letter = switch (place.what)
+        {
+            .Letter(isY) => if (isY) ".y" else ".x",
+            else => "",
+        };
+        page.line("{list}[{name}]{letter} = {new_};");
+    }
+
+    // ----------------------------------------------------------------- values
+
+    /// A value that can be given away.
+    string owned(var Page page, program.Value given)
+    {
+        val text = value(var page, given);
+        if (given.form.isList)
+        {
+            return if (given.what == .List) text.clone() else "world.{if (given.form.kind == .Text) "copyOfTexts" else "copyOfList"}({text})";
+        }
+        return if (given.form.kind == .Text) "string({text})" else text.clone();
+    }
+
+    /// Works a value out here, whatever changes afterwards.
+    string kept(var Page page, program.Value given)
+    {
+        val name = page.newName();
+        page.line("{typeOf(given.form)} {name} = {owned(var page, given)};");
+        return name;
+    }
+
+    /// The parts, in their order. Those before a call are worked out before it.
+    List<string> partsOf(var Page page, program.Value given)
+    {
+        var List<string> result = [];
+        for (i, part in given.parts)
+        {
+            val isBeforeSteps = given.parts[i + 1..].any((each) => hasSteps(each));
+            result.add(if (isBeforeSteps && !isSimple(part)) kept(var page, part) else value(var page, part));
+        }
+        return result;
+    }
+
+    string value(var Page page, program.Value given)
+    {
+        switch (given.what)
+        {
+            .Int(number) => return if (number < 0) "({number})" else "{number}",
+            .Float(number) => return "{number}",
+            .Truth(isTrue) => return if (isTrue) "true" else "false",
+            .Text => return quoted(given.text),
+            .Local(index) => return nameOf(index),
+            .Field(index) => return "this.{writer.object.fields[index].name}_",
+            .Step => return "world_.step",
+            .Format =>
+            {
+                val name = page.newName();
+                page.line("var string {name} = \"\";");
+                for (part in given.parts)
+                {
+                    if (part.what != .Text || !part.text.isEmpty)
+                    {
+                        val new_ = value(var page, part);
+                        page.line("{writer.appendTo(name, new_, part.form.kind)}");
+                    }
+                }
+                return name;
+            }
+            .Choice => return choice(var page, given),
+            .Call(index) => return call(var page, given, index),
+            .Both(operation) =>
+            {
+                if ((operation == .And || operation == .Or) && hasSteps(given.parts[1]))
+                {
+                    val name = page.newName();
+                    page.line("var bool {name} = {value(var page, given.parts[0])};");
+                    page.line("if ({if (operation == .And) "" else "!"}{name})");
+                    page.open();
+                    page.line("{name} = {value(var page, given.parts[1])};");
+                    page.close();
+                    return name;
+                }
+            }
+            else =>
+            {
+            }
+        }
+        val parts = partsOf(var page, given);
+        return switch (given.what)
+        {
+            .Letter(isY) => "{parts[0]}.{if (isY) "y" else "x"}",
+            .Not => "!({parts[0]})",
+            .Negative => switch (given.form.kind)
+            {
+                .Int => string("(0 -% {typed(given.parts[0], parts[0])})"),
+                .Float => string("(-{parts[0]})"),
+                else => string("world.negative({parts[0]})"),
+            },
+            .Both(operation) => both(given, operation, parts.view()),
+            .Vector => "world.Vector2 {{ x = {parts[0]}, y = {parts[1]} }}",
+            .ToFloat => if (isWhole(given.parts[0])) string("{parts[0]}.0") else string("cast<float32>({typed(given.parts[0], parts[0])})"),
+            .List => listOf(given, parts.view()),
+            .Item => "{parts[0]}[try world.placeIn({parts[1]}, {parts[0]}.length, {given.line})]",
+            .Count => "cast<int32>({parts[0]}.length)",
+            .Builtin(builtin_) => builtin(given, builtin_, parts.view()),
+            else => panic("this was handled above"),
+        };
+    }
+
+    string listOf(program.Value given, []string parts)
+    {
+        if (given.form.kind != .Text)
+        {
+            return "[{parts.join(", ")}]";
+        }
+        var List<string> copies = [];
+        for (part in parts)
+        {
+            copies.add("string({part})");
+        }
+        return "[{copies.join(", ")}]";
+    }
+
+    string choice(var Page page, program.Value given)
+    {
+        if (!hasSteps(given) && given.form.kind != .Text)
+        {
+            val first = typed(given.parts[1], value(var page, given.parts[1]));
+            return "(if ({value(var page, given.parts[0])}) {first} else {typed(given.parts[2], value(var page, given.parts[2]))})";
+        }
+        val name = page.newName();
+        page.line("var {typeOf(given.form)} {name} = {emptyOf(given.form)};");
+        page.line("if ({value(var page, given.parts[0])})");
+        page.open();
+        page.line("{name} = {owned(var page, given.parts[1])};");
+        page.close();
+        page.line("else");
+        page.open();
+        page.line("{name} = {owned(var page, given.parts[2])};");
+        page.close();
+        return name;
+    }
+
+    string call(var Page page, program.Value given, usize index)
+    {
+        var string arguments = "";
+        for (part in given.parts)
+        {
+            arguments.append(string(", {kept(var page, part)}"));
+        }
+        val called = "try {writer.object.functions[index].name}_{index}(var world_{arguments})";
+        page.line("try world_.enter({given.line});");
+        if (given.form.kind == .Nothing)
+        {
+            page.line("{called};");
+            page.line("world_.leave();");
+            return "";
+        }
+        val name = page.newName();
+        page.line("val {name} = {called};");
+        page.line("world_.leave();");
+        return name;
+    }
+
+    string both(program.Value given, program.Operator operation, []string parts)
+    {
+        val kind = given.parts[0].form.kind;
+        val isInt = kind == .Int;
+        val left = typed(given.parts[0], parts[0]);
+        val right = parts[1].view();
+        if (isInt && operation == .Divide)
+        {
+            return "(try world.divide({left}, {right}, {given.line}))";
+        }
+        val sign = switch (operation)
+        {
+            .Add => if (isInt) "+%" else "+",
+            .Subtract => if (isInt) "-%" else "-",
+            .Multiply => if (isInt) "*%" else "*",
+            .Divide => "/",
+            .Rest => return string("(try world.rest({left}, {right}, {given.line}))"),
+            .Equal => "==",
+            .Unequal => "!=",
+            .Less => "<",
+            .LessOrEqual => "<=",
+            .More => ">",
+            .MoreOrEqual => ">=",
+            .And => "&&",
+            .Or => "||",
+        };
+        return "({left} {sign} {right})";
+    }
+
+    string builtin(program.Value given, program.Builtin which, []string parts)
+    {
+        val isInt = given.form.kind == .Int;
+        val name = switch (which)
+        {
+            .Min => if (isInt) "min" else "world.smaller",
+            .Max => if (isInt) "max" else "world.larger",
+            .Abs => "abs",
+            .Floor => "math.floor",
+            .Sqrt => "math.sqrt",
+            .Sin => "math.sin",
+            .Cos => "math.cos",
+            .Length => "world.lengthOf",
+            .Whole => "world.whole",
+            .Random => "world_.randomBetween",
+            .Axis => "world_.axis",
+            .Pressed => return "(world_.axis({parts[0]}) != 0)",
+        };
+        val first = typed(given.parts[0], parts[0]);
+        return if (parts.length > 1) "{name}({first}, {parts[1]})" else "{name}({first})";
+    }
+}

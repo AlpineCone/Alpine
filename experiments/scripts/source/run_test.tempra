@@ -1,0 +1,98 @@
+// Checks what running scripts do, above all when they change meanwhile.
+
+import check;
+import code;
+import machine;
+import read;
+import std.files;
+import world;
+
+own *machine.Machine machineFor(str text)
+{
+    return new machine.Machine(scriptFor(text));
+}
+
+code.Script scriptFor(str text)
+{
+    val file = read.read(text) catch (error) panic("{error.describe()}");
+    val objects = check.check(file) catch (error) panic("{error.describe()}");
+    return code.compile(objects[0]);
+}
+
+str problemWith(str statements, var string message) from message
+{
+    val file = read.read("object A {{ int score = 1; int half(int a) {{ return a / 2; }} on start {{ {statements} }} }}") catch (error)
+    {
+        message = error.describe();
+        return message;
+    };
+    _ = check.check(file) catch (error)
+    {
+        message = error.describe();
+        return message;
+    };
+    return "";
+}
+
+test "a script changes while it runs"
+{
+    val lampText = files.readText("../samples/lamp.ridge") catch (_) panic("run this in the folder 'source'");
+    var game = world.Game {};
+    var lamp = machineFor(lampText);
+    raw *var machine.Machine running = &var *lamp;
+    game.add(lamp);
+    for (_ in 0..4)
+    {
+        game.frame(1, []);
+    }
+    expect(game.world.output == "tick 0\ntick 1\ntick 2\n");
+    game.world.output.clear();
+
+    // Another handler changes, and a field comes in front of the others. What waits goes on.
+    unsafe running.replace(scriptFor(lampText.replace("float light = 1;", "string color = \"red\";\n    float light = 1;").replace("light * 0.5", "light + step")));
+    game.afterReload(0);
+    game.frame(1, []);
+    expect(game.state() == "tick 3\nposition=(0.0, 0.0) color=red light=1.0625 count=4 seen=0,1,2,3,  waiting: 1\n");
+    game.world.output.clear();
+
+    // The handler that waits changes itself, so it ends. It does not start again.
+    unsafe running.replace(scriptFor(lampText.replace("tick", "tock")));
+    game.afterReload(0);
+    game.frame(1, []);
+    expect(game.state() == "position=(0.0, 0.0) light=0.53125 count=4 seen=0,1,2,3,  waiting: 0\n");
+
+    // A field that has another type starts anew. One that still has its first value takes the new one.
+    unsafe running.replace(scriptFor(lampText.replace("int count = 0", "float count = 7").replace("float light = 1", "float light = 4")));
+    game.afterReload(0);
+    game.frame(1, []);
+    expect(game.state() == "position=(0.0, 0.0) light=0.265625 count=7.0 seen=0,1,2,3,  waiting: 0\n");
+    unsafe running.replace(scriptFor(lampText.replace("int count = 0", "float count = 8")));
+    game.afterReload(0);
+    game.frame(1, []);
+    expect(game.state() == "position=(0.0, 0.0) light=0.1328125 count=8.0 seen=0,1,2,3,  waiting: 0\n");
+}
+
+test "mistakes have a line and a reason"
+{
+    var string message = "";
+    expect(problemWith("score = 1.5;", var message) == "line 1: expected int, found float");
+    expect(problemWith("val a = 1; a = 2;", var message) == "line 1: 'a' cannot change");
+    expect(problemWith("score = half(1, 2);", var message) == "line 1: 'half' takes 1 values");
+    expect(problemWith("half(1); scor = 2;", var message) == "line 1: there is no 'scor' here");
+    expect(problemWith("break;", var message) == "line 1: this is not in a loop");
+    expect(problemWith("if (score) {{ }}", var message) == "line 1: expected bool, found int");
+    expect(problemWith("val b = \"a\" + 1;", var message) == "line 1: this does not work with string and int");
+    expect(problemWith("score = half(score) / 2;", var message) == "");
+}
+
+test "a mistake stops the object and not the game"
+{
+    var game = world.Game {};
+    game.add(machineFor("object A\n{{\n    List<int> all = [1];\n    on start\n    {{\n        wait 1;\n        print(\"{{all[3]}}\");\n    }}\n    on update {{ print(\"a\"); }}\n}}"));
+    game.add(machineFor("object B {{ int deep(int a) {{ return deep(a + 1); }} on start {{ print(\"{{deep(0)}}\"); }} }}"));
+    for (_ in 0..3)
+    {
+        game.frame(1, []);
+    }
+    expect(game.world.output == "a\nline 1: functions call each other without an end\nline 7: there is no item 3 in a list with 1 items\n");
+}

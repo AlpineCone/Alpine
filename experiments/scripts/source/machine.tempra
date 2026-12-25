@@ -1,0 +1,551 @@
+// Runs bytecode. The writer of the bytecode makes sure that every register exists, so they are
+// not checked here again. Everything that depends on numbers of the script is.
+
+import code;
+import program;
+import std.math;
+import world;
+
+/// A handler in the middle of its work.
+struct Waiting
+{
+    uint32 task;
+    usize function;
+    usize next; ///< The instruction with which it goes on.
+    world.Registers registers;
+}
+
+/// A function that waits for one that it has called.
+struct Caller
+{
+    usize function;
+    usize next;
+    [4]usize start;
+}
+
+public struct Machine : world.Script
+{
+    code.Script script;
+    List<usize> handlerFunctions = [];
+    List<world.HandlerInfo> handlerInfos = [];
+    world.Registers own_ = world.Registers {}; ///< The fields.
+    world.Registers stack = world.Registers {};
+    List<Waiting> waiting = [];
+    List<Caller> callers = [];
+
+    public this(own code.Script given)
+    {
+        script = given;
+        handlerFunctions = [];
+        handlerInfos = [];
+        own_ = world.Registers {};
+        stack = world.Registers {};
+        waiting = [];
+        callers = [];
+        prepare();
+    }
+
+    void prepare() var
+    {
+        handlerFunctions.clear();
+        handlerInfos.clear();
+        for (i, function in script.functions)
+        {
+            if (function.isHandler)
+            {
+                handlerFunctions.add(i);
+                handlerInfos.add(world.HandlerInfo { name = function.name.clone(), restarts = function.restarts });
+            }
+        }
+        var [4]usize counts = [0, 0, 0, 0];
+        for (field in script.fields)
+        {
+            counts[cast<usize>(code.bankOf(field.form))] += 1;
+        }
+        own_ = world.Registers {};
+        own_.need(counts);
+        var nowhere = world.World {};
+        start(script.functions.length);
+        _ = run(var nowhere, 0, script.functions.length, 0) catch (_) panic("the first values are fixed");
+    }
+
+    /// Changes the script while the game runs. Fields keep their values if their name and type
+    /// stay, unless a field still has its first value and the new script has another one. A
+    /// handler that waits goes on if nothing in it has changed, and ends otherwise.
+    public void replace(own code.Script new_) var
+    {
+        val old = exchange(var script, new_);
+        val values = exchange(var own_, world.Registers {});
+        // The first values of the old script, to see which fields have changed since.
+        val now = exchange(var script, old);
+        prepare();
+        val firsts = exchange(var own_, world.Registers {});
+        val before = exchange(var script, now);
+        prepare();
+        for (field in script.fields)
+        {
+            val place = before.fields.findWhere((each) => each.name == field.name && each.form == field.form) ?? continue;
+            val from = before.fields[place].index;
+            switch (code.bankOf(field.form))
+            {
+                .Words =>
+                {
+                    if (values.words[from] != firsts.words[from])
+                    {
+                        own_.words[field.index] = values.words[from];
+                    }
+                }
+                .Texts =>
+                {
+                    if (values.texts[from] != firsts.texts[from])
+                    {
+                        own_.texts[field.index] = values.texts[from].clone();
+                    }
+                }
+                .WordLists =>
+                {
+                    if (values.wordLists[from].view() != firsts.wordLists[from].view())
+                    {
+                        world.copyWords(var own_.wordLists[field.index], values.wordLists[from].view());
+                    }
+                }
+                .TextLists =>
+                {
+                    if (values.textLists[from].view() != firsts.textLists[from].view())
+                    {
+                        world.copyTexts(var own_.textLists[field.index], values.textLists[from].view());
+                    }
+                }
+            }
+        }
+        for (each in exchange(var waiting, []))
+        {
+            val print = &before.codes[each.function].print;
+            val place = script.codes.findWhere((other) => other.print == print[..]) ?? continue;
+            waiting.add(Waiting { task = each.task, function = place, next = each.next, registers = copyOf(each.registers) });
+        }
+    }
+
+    /// The new number of a handler, for the tasks of the game.
+    public ?usize handlerOf(uint32 task)
+    {
+        val place = waiting.findWhere((each) => each.task == task) ?? return null;
+        val function = waiting[place].function;
+        return handlerFunctions.findWhere((each) => each == function);
+    }
+
+    public []world.HandlerInfo handlers()
+    {
+        return handlerInfos.view();
+    }
+
+    public world.Mistake!world.Outcome begin(var world.World world_, uint32 task, usize handler, []world.Argument arguments) var
+    {
+        val function = handlerFunctions[handler];
+        start(function);
+        var usize word = 0;
+        var usize text = 0;
+        for (argument in arguments)
+        {
+            switch (argument)
+            {
+                .Text(value) =>
+                {
+                    stack.texts[text] = value.clone();
+                    text += 1;
+                }
+                else =>
+                {
+                    stack.words[word] = world.wordIn(argument);
+                    word += 1;
+                }
+            }
+        }
+        return try run(var world_, task, function, 0);
+    }
+
+    public world.Mistake!world.Outcome resume(var world.World world_, uint32 task) var
+    {
+        val place = waiting.findWhere((each) => each.task == task) ?? panic("nothing waits with this number");
+        val each = waiting.removeAt(place);
+        val function = each.function;
+        val next = each.next;
+        // The registers that run move in, and what was there is reused.
+        stack = each.registers;
+        return try run(var world_, task, function, next);
+    }
+
+    public void drop(uint32 task) var
+    {
+        waiting.removeWhere((each) => each.task == task);
+    }
+
+    public string fields()
+    {
+        var string text = "";
+        for (field in script.fields)
+        {
+            text.append(string("{field.name}="));
+            val index = field.index;
+            switch (code.bankOf(field.form))
+            {
+                .Words => writeWord(var text, own_.words[index], field.form.kind),
+                .Texts => text.append(own_.texts[index]),
+                .WordLists =>
+                {
+                    for (each in own_.wordLists[index])
+                    {
+                        writeWord(var text, each, field.form.kind);
+                        text.append(",");
+                    }
+                }
+                .TextLists =>
+                {
+                    for (each in own_.textLists[index])
+                    {
+                        text.append(each);
+                        text.append(",");
+                    }
+                }
+            }
+            text.append(" ");
+        }
+        return text;
+    }
+
+    void start(usize function) var
+    {
+        val called = &script.codes[function];
+        stack.need(called.sizes);
+        for (i, each in called.constants)
+        {
+            stack.words[called.argumentWords + i] = each;
+        }
+    }
+
+    /// Only for a register that exists.
+    raw *string textAt(uint16 operand, raw *code.Code current, usize first)
+    {
+        if (operand & code.fieldBit != 0)
+        {
+            return &own_.texts[operand & 0x7fff];
+        }
+        return if (operand & code.constantBit != 0) unsafe &current.texts[operand & 0x3fff] else &stack.texts[first + operand];
+    }
+
+    raw *var string varText(uint16 operand, usize first) var
+    {
+        return if (operand & code.fieldBit != 0) &var own_.texts[operand & 0x7fff] else &var stack.texts[first + operand];
+    }
+
+    raw *var List<uint64> wordsAt(uint16 operand, usize first) var
+    {
+        return if (operand & code.fieldBit != 0) &var own_.wordLists[operand & 0x7fff] else &var stack.wordLists[first + operand];
+    }
+
+    raw *var List<string> textsAt(uint16 operand, usize first) var
+    {
+        return if (operand & code.fieldBit != 0) &var own_.textLists[operand & 0x7fff] else &var stack.textLists[first + operand];
+    }
+
+    world.Mistake!world.Outcome run(var world.World world_, uint32 task, usize firstFunction, usize firstInstruction) var
+    {
+        var function = firstFunction;
+        var next = firstInstruction;
+        var [4]usize start_ = [0, 0, 0, 0];
+        callers.clear();
+        while (true)
+        {
+            // Again after every call, because the registers may have moved.
+            raw *code.Code current = &script.codes[function];
+            raw *var uint64 w = &var stack.words[start_[0]];
+            raw *code.Instruction instructions = unsafe &current.instructions[0];
+            raw *var uint64 fieldWords = &var own_.words[0];
+            while (true)
+            {
+                val it = unsafe *offset(instructions, next);
+                next += 1;
+                unsafe
+                {
+                    switch (it.op)
+                    {
+                        .Move => *offset(w, it.a) = *offset(w, it.b),
+                        .GetField => *offset(w, it.a) = *offset(fieldWords, it.b),
+                        .SetField => *offset(fieldWords, it.a) = *offset(w, it.b),
+                        .GetStep => setFloat(w, it.a, world_.step),
+                        .AddInt => setInt(w, it.a, int(w, it.b) +% int(w, it.c)),
+                        .SubtractInt => setInt(w, it.a, int(w, it.b) -% int(w, it.c)),
+                        .MultiplyInt => setInt(w, it.a, int(w, it.b) *% int(w, it.c)),
+                        .DivideInt => setInt(w, it.a, try world.divide(int(w, it.b), int(w, it.c), current.lines[next - 1])),
+                        .RestInt => setInt(w, it.a, try world.rest(int(w, it.b), int(w, it.c), current.lines[next - 1])),
+                        .NegativeInt => setInt(w, it.a, 0 -% int(w, it.b)),
+                        .AddFloat => setFloat(w, it.a, float(w, it.b) + float(w, it.c)),
+                        .SubtractFloat => setFloat(w, it.a, float(w, it.b) - float(w, it.c)),
+                        .MultiplyFloat => setFloat(w, it.a, float(w, it.b) * float(w, it.c)),
+                        .DivideFloat => setFloat(w, it.a, float(w, it.b) / float(w, it.c)),
+                        .NegativeFloat => setFloat(w, it.a, -float(w, it.b)),
+                        .AddVector => setVector(w, it.a, vector_(w, it.b) + vector_(w, it.c)),
+                        .SubtractVector => setVector(w, it.a, vector_(w, it.b) - vector_(w, it.c)),
+                        .MultiplyVector => setVector(w, it.a, vector_(w, it.b) * float(w, it.c)),
+                        .NegativeVector =>
+                        {
+                            val given = vector_(w, it.b);
+                            setVector(w, it.a, world.Vector2 { x = -given.x, y = -given.y });
+                        }
+                        .Not => *offset(w, it.a) = *offset(w, it.b) ^ 1,
+                        .EqualWord => setBool(w, it.a, *offset(w, it.b) == *offset(w, it.c)),
+                        .LessInt => setBool(w, it.a, int(w, it.b) < int(w, it.c)),
+                        .LessOrEqualInt => setBool(w, it.a, int(w, it.b) <= int(w, it.c)),
+                        .EqualFloat => setBool(w, it.a, float(w, it.b) == float(w, it.c)),
+                        .LessFloat => setBool(w, it.a, float(w, it.b) < float(w, it.c)),
+                        .LessOrEqualFloat => setBool(w, it.a, float(w, it.b) <= float(w, it.c)),
+                        .EqualVector => setBool(w, it.a, vector_(w, it.b) == vector_(w, it.c)),
+                        .EqualText => setBool(w, it.a, *textAt(it.b, current, start_[1]) == *textAt(it.c, current, start_[1])),
+                        .ToFloat => setFloat(w, it.a, cast<float32>(int(w, it.b))),
+                        .Whole => setInt(w, it.a, world.whole(float(w, it.b))),
+                        .GetX => setFloat(w, it.a, vector_(w, it.b).x),
+                        .GetY => setFloat(w, it.a, vector_(w, it.b).y),
+                        .SetX => setVector(w, it.a, world.Vector2 { x = float(w, it.b), y = vector_(w, it.a).y }),
+                        .SetY => setVector(w, it.a, world.Vector2 { x = vector_(w, it.a).x, y = float(w, it.b) }),
+                        .MakeVector => setVector(w, it.a, world.Vector2 { x = float(w, it.b), y = float(w, it.c) }),
+                        .MinInt => setInt(w, it.a, min(int(w, it.b), int(w, it.c))),
+                        .MaxInt => setInt(w, it.a, max(int(w, it.b), int(w, it.c))),
+                        .MinFloat => setFloat(w, it.a, world.smaller(float(w, it.b), float(w, it.c))),
+                        .MaxFloat => setFloat(w, it.a, world.larger(float(w, it.b), float(w, it.c))),
+                        .Abs => setFloat(w, it.a, abs(float(w, it.b))),
+                        .Floor => setFloat(w, it.a, math.floor(float(w, it.b))),
+                        .Sqrt => setFloat(w, it.a, math.sqrt(float(w, it.b))),
+                        .Sin => setFloat(w, it.a, math.sin(float(w, it.b))),
+                        .Cos => setFloat(w, it.a, math.cos(float(w, it.b))),
+                        .Length => setFloat(w, it.a, world.lengthOf(vector_(w, it.b))),
+                        .Random => setFloat(w, it.a, world_.randomBetween(float(w, it.b), float(w, it.c))),
+                        .Axis => setFloat(w, it.a, world_.axis(*textAt(it.b, current, start_[1]))),
+                        .Pressed => setBool(w, it.a, world_.axis(*textAt(it.b, current, start_[1])) != 0),
+                        .Jump => next = it.c,
+                        .JumpIfTrue => next = if (*offset(w, it.a) != 0) it.c else next,
+                        .JumpIfFalse => next = if (*offset(w, it.a) == 0) it.c else next,
+                        .JumpUnlessLess => next = if (int(w, it.a) < int(w, it.b)) next else it.c,
+                        .CountUp =>
+                        {
+                            val number = int(w, it.a) +% 1;
+                            setInt(w, it.a, number);
+                            next = if (number < int(w, it.b)) it.c else next;
+                        }
+                        .MoveText =>
+                        {
+                            val from = textAt(it.b, current, start_[1]);
+                            val to = varText(it.a, start_[1]);
+                            to.clear();
+                            to.append(*from);
+                        }
+                        .ClearText => varText(it.a, start_[1]).clear(),
+                        .AppendText => varText(it.a, start_[1]).append(*textAt(it.b, current, start_[1])),
+                        .AppendInt => world.writeInt(var *varText(it.a, start_[1]), int(w, it.b)),
+                        .AppendFloat => world.writeFloat(var *varText(it.a, start_[1]), float(w, it.b)),
+                        .AppendBool => world.writeBool(var *varText(it.a, start_[1]), *offset(w, it.b) != 0),
+                        .AppendVector => world.writeVector(var *varText(it.a, start_[1]), vector_(w, it.b)),
+                        .MoveWords => world.copyWords(var *wordsAt(it.a, start_[2]), wordsAt(it.b, start_[2]).view()),
+                        .ClearWords => wordsAt(it.a, start_[2]).clear(),
+                        .AddWord => wordsAt(it.a, start_[2]).add(*offset(w, it.b)),
+                        .GetWord =>
+                        {
+                            val items = wordsAt(it.b, start_[2]);
+                            val index = int(w, it.c);
+                            if (cast<usize>(truncate<uint32>(index)) >= items.length)
+                            {
+                                _ = try world.placeIn(index, items.length, current.lines[next - 1]);
+                            }
+                            *offset(w, it.a) = *offset(items.view().pointer, index);
+                        }
+                        .SetWord =>
+                        {
+                            val items = wordsAt(it.a, start_[2]);
+                            val place = try world.placeIn(int(w, it.b), items.length, current.lines[next - 1]);
+                            (*items)[place] = *offset(w, it.c);
+                        }
+                        .RemoveWord =>
+                        {
+                            val items = wordsAt(it.a, start_[2]);
+                            _ = items.removeAt(try world.placeIn(int(w, it.b), items.length, current.lines[next - 1]));
+                        }
+                        .CountWords => setInt(w, it.a, cast<int32>(wordsAt(it.b, start_[2]).length)),
+                        .MoveTexts => world.copyTexts(var *textsAt(it.a, start_[3]), textsAt(it.b, start_[3]).view()),
+                        .ClearTexts => textsAt(it.a, start_[3]).clear(),
+                        .AddText => textsAt(it.a, start_[3]).add(textAt(it.b, current, start_[1]).clone()),
+                        .GetText =>
+                        {
+                            val items = textsAt(it.b, start_[3]);
+                            val place = try world.placeIn(int(w, it.c), items.length, current.lines[next - 1]);
+                            *varText(it.a, start_[1]) = (*items)[place].clone();
+                        }
+                        .SetText =>
+                        {
+                            val items = textsAt(it.a, start_[3]);
+                            val place = try world.placeIn(int(w, it.b), items.length, current.lines[next - 1]);
+                            (*items)[place] = textAt(it.c, current, start_[1]).clone();
+                        }
+                        .RemoveText =>
+                        {
+                            val items = textsAt(it.a, start_[3]);
+                            _ = items.removeAt(try world.placeIn(int(w, it.b), items.length, current.lines[next - 1]));
+                        }
+                        .CountTexts => setInt(w, it.a, cast<int32>(textsAt(it.b, start_[3]).length)),
+                        .Call =>
+                        {
+                            try world_.enter(current.lines[next - 1]);
+                            callers.add(Caller { function = function, next = next, start = start_ });
+                            val called = &script.codes[it.a];
+                            start_ = [start_[0] + it.b, start_[1] + it.c, start_[2] + current.sizes[2], start_[3] + current.sizes[3]];
+                            val sizes = called.sizes;
+                            stack.need([start_[0] + sizes[0], start_[1] + sizes[1], start_[2] + sizes[2], start_[3] + sizes[3]]);
+                            raw *var uint64 to = &var stack.words[start_[0]];
+                            for (i, each in called.constants)
+                            {
+                                *offset(to, called.argumentWords + i) = each;
+                            }
+                            function = it.a;
+                            next = 0;
+                            break;
+                        }
+                        .Return =>
+                        {
+                            val caller = callers.removeLast();
+                            if (caller == null)
+                            {
+                                return .Done;
+                            }
+                            world_.leave();
+                            function = caller.function;
+                            next = caller.next;
+                            start_ = caller.start;
+                            break;
+                        }
+                        .Print => world_.show(*textAt(it.a, current, start_[1])),
+                        .Send =>
+                        {
+                            val event = &script.events[it.a];
+                            var List<world.Argument> arguments = [];
+                            var word = it.b;
+                            var text = it.c;
+                            for (form in event.forms)
+                            {
+                                if (form.kind == .Text)
+                                {
+                                    arguments.add(.Text(textAt(text, current, start_[1]).clone()));
+                                    text += 1;
+                                    continue;
+                                }
+                                arguments.add(switch (form.kind)
+                                {
+                                    .Int => world.Argument.Int(int(w, word)),
+                                    .Float => world.Argument.Float(float(w, word)),
+                                    .Bool => world.Argument.Bool(*offset(w, word) != 0),
+                                    else => world.Argument.Vector2(vector_(w, word)),
+                                });
+                                word += 1;
+                            }
+                            world_.send(event.name, arguments);
+                        }
+                        .Sleep =>
+                        {
+                            val seconds = float(w, it.a);
+                            rest(task, function, next);
+                            return .Sleep(seconds);
+                        }
+                        .NextFrame =>
+                        {
+                            rest(task, function, next);
+                            return .NextFrame;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts the registers away until the handler goes on.
+    void rest(uint32 task, usize function, usize next) var
+    {
+        waiting.add(Waiting { task = task, function = function, next = next, registers = exchange(var stack, world.Registers {}) });
+    }
+}
+
+// --------------------------------------------------------------------- words
+
+unsafe int32 int(raw *uint64 words, uint16 index)
+{
+    return world.intOf(unsafe *offset(words, index));
+}
+
+unsafe float32 float(raw *uint64 words, uint16 index)
+{
+    return world.floatOf(unsafe *offset(words, index));
+}
+
+unsafe world.Vector2 vector_(raw *uint64 words, uint16 index)
+{
+    return world.vectorOf(unsafe *offset(words, index));
+}
+
+unsafe void setInt(raw *var uint64 words, uint16 index, int32 value)
+{
+    unsafe
+    {
+        *offset(words, index) = world.wordOfInt(value);
+    }
+}
+
+unsafe void setFloat(raw *var uint64 words, uint16 index, float32 value)
+{
+    unsafe
+    {
+        *offset(words, index) = world.wordOfFloat(value);
+    }
+}
+
+unsafe void setBool(raw *var uint64 words, uint16 index, bool value)
+{
+    unsafe
+    {
+        *offset(words, index) = if (value) 1 else 0;
+    }
+}
+
+unsafe void setVector(raw *var uint64 words, uint16 index, world.Vector2 value)
+{
+    unsafe
+    {
+        *offset(words, index) = world.wordOfVector(value);
+    }
+}
+
+void writeWord(var string text, uint64 word, program.Base kind)
+{
+    switch (kind)
+    {
+        .Int => world.writeInt(var text, world.intOf(word)),
+        .Float => world.writeFloat(var text, world.floatOf(word)),
+        .Bool => world.writeBool(var text, word != 0),
+        else => world.writeVector(var text, world.vectorOf(word)),
+    }
+}
+
+world.Registers copyOf(world.Registers from)
+{
+    var result = world.Registers {};
+    world.copyWords(var result.words, from.words.view());
+    world.copyTexts(var result.texts, from.texts.view());
+    for (each in from.wordLists)
+    {
+        var List<uint64> list = [];
+        world.copyWords(var list, each.view());
+        result.wordLists.add(list);
+    }
+    for (each in from.textLists)
+    {
+        var List<string> list = [];
+        world.copyTexts(var list, each.view());
+        result.textLists.add(list);
+    }
+    return result;
+}
