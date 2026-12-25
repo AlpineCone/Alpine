@@ -1,0 +1,36 @@
+# Draws the test scenes of the shader compiler with Metal, and compares them with the pictures
+# that WebGPU has drawn from the same shaders.
+name: Shaders
+
+on:
+  push:
+    paths: ["experiments/shaders/**", ".github/workflows/shaders.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Draw with Metal
+        working-directory: experiments/shaders
+        run: |
+          mkdir -p out
+          swiftc -O -o out/metal hosts/metal.swift
+          python3 -m venv out/python
+          out/python/bin/pip install --quiet pillow
+          for name in snow everything; do
+            out/metal compiled/$name out/$name-metal.rgba
+            out/python/bin/python hosts/compare.py compiled/$name-web.png out/$name-metal.rgba || failed=1
+          done
+          exit ${failed:-0}
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal
+          path: experiments/shaders/out/*.png

@@ -1,0 +1,54 @@
+import std.console;
+import std.json;
+
+struct Vector { public float32 x; public float32 y; }
+enum Team { Red, Blue }
+
+/// What the game writes. Nothing about it is registered anywhere.
+struct Player
+{
+    public string name = "Nobody";
+    public Vector place = Vector { x = 0, y = 0 };
+    public int32 health = 100;
+    public Team team = .Red;
+    public bool isJumping = false;
+}
+
+/// The lines of the panel in the editor.
+void showPanel<T>(*T component)
+{
+    console.printLine("[{typeInfo<T>().name}]");
+    comptime for (field in typeInfo<T>().fields)
+    {
+        comptime val info = typeInfo<field.Type>();
+        comptime if (info.kind == .Struct && info.name != "string")
+        {
+            comptime for (part in info.fields)
+            {
+                console.printLine("  {field.name}.{part.name}: {*part.of(field.of(component))}");
+            }
+        }
+        else
+        {
+            console.printLine("  {field.name}: {*field.of(component)}");
+            comptime if (info.kind == .Enum)
+            {
+                comptime for (each in info.variants)
+                {
+                    console.printLine("    can be {each.name}");
+                }
+            }
+        }
+    }
+}
+
+!void main()
+{
+    var player = Player { name = "Ada", health = 80, team = .Blue };
+    showPanel(&player);
+    val text = json.write(player);
+    console.printLine(text);
+    // A save from an older version, which had no team yet.
+    val old = try json.read<Player>("{{\"name\": \"Bob\", \"health\": 5}}");
+    console.printLine(json.write(old));
+}

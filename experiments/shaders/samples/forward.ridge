@@ -1,0 +1,70 @@
+// What the engine writes: where the ground is, and how light falls on a material.
+
+data Frame
+{
+    Matrix camera;
+    Vector3 eye;
+    float time;
+    Vector3 sun;
+    float fogStart;
+    Color sky;
+}
+
+data Point
+{
+    Vector4 screen;
+    Vector3 world;
+    Vector3 normal;
+    Vector2 uv;
+}
+
+data Surface
+{
+    Color color;
+    float roughness = 0.5;
+    float glow = 0;
+}
+
+float heightAt(Vector2 place)
+{
+    return hills(Vector3(place.x * 0.35, 0, place.y * 0.35), 4) * 4 - 1.5;
+}
+
+pass Forward
+{
+    Frame frame;
+
+    /// A field of 64 by 64 squares, each with two triangles.
+    Point corner(int number)
+    {
+        val square = number / 6;
+        val which = number % 6;
+        val right = if (which == 1 || which == 2 || which == 4) 1 else 0;
+        val far = if (which == 2 || which == 4 || which == 5) 1 else 0;
+        val uv = Vector2(square % 64 + right, square / 64 + far) / 64;
+        val flat = (uv - Vector2(0.5)) * 16;
+        val world = Vector3(flat.x, heightAt(flat), flat.y);
+        val step = 0.05;
+        val slope = Vector3(
+            heightAt(flat - Vector2(step, 0)) - heightAt(flat + Vector2(step, 0)),
+            step * 2,
+            heightAt(flat - Vector2(0, step)) - heightAt(flat + Vector2(0, step)));
+        return Point { screen = frame.camera * Vector4(world, 1), world = world, normal = normalize(slope), uv = uv };
+    }
+
+    Color pixel(Point point)
+    {
+        val it = surface(point);
+        val normal = normalize(point.normal);
+        val view = normalize(frame.eye - point.world);
+        val direct = max(dot(normal, frame.sun), 0);
+        val half = normalize(view + frame.sun);
+        val power = 2 / max(it.roughness * it.roughness * it.roughness, 0.001);
+        val shine = pow(max(dot(normal, half), 0), power) * (1 - it.roughness) * direct;
+        val light = it.color * (0.25 + 0.75 * direct) + Color(shine + it.glow);
+        val fog = smoothstep(frame.fogStart, frame.fogStart * 3, length(frame.eye - point.world));
+        val seen = mix(light, frame.sky, fog);
+        // For screens, which show dark colors brighter than they are.
+        return Color(pow(clamp(seen.rgb, 0, 1), 0.4545), 1);
+    }
+}

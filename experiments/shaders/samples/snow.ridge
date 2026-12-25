@@ -1,0 +1,26 @@
+// What a game writes: the snow of game 11, Downhill.
+
+material Snow
+{
+    Color tint = "#EEF4FF";
+    Color rock = "#6B6259";
+    float sparkle = 0.8;
+    Vector2 drift = Vector2(0.02, 0.01);
+    Texture tracks;
+
+    Surface surface(Point point)
+    {
+        val depth = tracks.at(point.uv * 4 + drift * frame.time).r;
+        val glitter = noise(point.world * 40) > 0.8;
+        var base = mix(tint, tint * 0.6, depth);
+        if (point.normal.y < 0.72)
+        {
+            base = mix(rock, rock * 0.4, noise(point.world * 6));
+        }
+        else if (glitter && depth < 0.5)
+        {
+            return Surface { color = base, roughness = 0.2, glow = sparkle * 0.3 };
+        }
+        return Surface { color = base, roughness = 0.6 + depth * 0.2 };
+    }
+}

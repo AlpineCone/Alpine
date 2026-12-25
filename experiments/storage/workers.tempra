@@ -1,0 +1,118 @@
+// Threads that stay and wait for work, one per processor core.
+
+import std.atomics;
+import std.threads;
+
+/// One call of `forEachIndex`.
+struct Job
+{
+    raw *var (void(usize)) work;
+    usize count;
+    atomics.Atomic<usize> next;
+}
+
+struct Board : unsafe Sendable
+{
+    ?raw *Job job = null;
+    usize number = 0; ///< Of the job. Tells a thread whether it has seen it.
+    usize active = 0; ///< How many threads are at it.
+    bool isClosed = false;
+}
+
+/// Runs small pieces of work on all processor cores.
+public struct Workers
+{
+    own *threads.Locked<Board> board;
+    List<threads.Thread> team = [];
+
+    /// With this many threads, of which the one that calls is one.
+    public this(usize count)
+    {
+        board = new threads.Locked<Board>(Board {});
+        team = [];
+        for (_ in 1..count)
+        {
+            val place = BoardPointer { pointer = &*board };
+            team.add(threads.start(own () => help(place)) catch (_) break);
+        }
+    }
+
+    ~this()
+    {
+        board.use((it) => { it.isClosed = true; });
+        team.clear();
+    }
+
+    /// Calls the function for every index below the count, in any order, and returns when
+    /// all calls are done.
+    public void forEachIndex(usize count, @shared void(usize) work) var
+    {
+        if (team.isEmpty || count <= 1)
+        {
+            for (i in 0..count)
+            {
+                work(i);
+            }
+            return;
+        }
+        var function = work;
+        val job = Job { work = &var function, count = count, next = atomics.Atomic<usize>(0) };
+        raw *Job pointer = &job;
+        board.use((it) =>
+        {
+            it.job = pointer;
+            it.number += 1;
+        });
+        unsafe takePart(pointer);
+        board.useWhen((it) => it.active == 0, (it) => { it.job = null; });
+    }
+}
+
+struct BoardPointer : unsafe Sendable
+{
+    raw *threads.Locked<Board> pointer;
+}
+
+void help(BoardPointer place)
+{
+    val board = unsafe &*place.pointer;
+    var usize seen = 0;
+    while (true)
+    {
+        var ?raw *Job job = null;
+        var isClosed = false;
+        val last = seen;
+        board.useWhen((it) => it.number != last || it.isClosed, (it) =>
+        {
+            seen = it.number;
+            job = it.job;
+            isClosed = it.isClosed;
+            if (job != null)
+            {
+                it.active += 1;
+            }
+        });
+        if (isClosed)
+        {
+            return;
+        }
+        unsafe takePart(job ?? continue);
+        board.use((it) => { it.active -= 1; });
+    }
+}
+
+unsafe void takePart(raw *Job job)
+{
+    unsafe
+    {
+        while (true)
+        {
+            val index = job.next.addUnordered(1);
+            if (index >= job.count)
+            {
+                return;
+            }
+            (*job.work)(index);
+        }
+    }
+}

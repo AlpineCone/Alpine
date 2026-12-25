@@ -1,0 +1,502 @@
+// A first try at how Alpine stores game objects. An object is a number, and what it has are its
+// components, which are ordinary structs. Objects with the same kinds of components share a
+// table, where the components of one kind stand next to each other in memory.
+
+/// Which object. The number of a removed one is used again, with another generation.
+public struct ObjectId
+{
+    public uint32 index;
+    public uint32 generation;
+}
+
+/// Where the components of an object are.
+struct Home
+{
+    uint32 generation;
+    uint32 table;
+    uint32 row;
+}
+
+// ---------------------------------------------------------------------- tables
+
+/// Each kind of component has a function of its own here, whose address tells it from the others.
+void mark<T>()
+{
+}
+
+public usize kindOf<T>()
+{
+    raw void() marker = mark<T>;
+    return unsafe bitCast<usize>(marker);
+}
+
+/// All components of one kind in a table.
+interface Column
+{
+    usize kind();
+    /// Where the `List` with the components is.
+    raw *var void list() var;
+    own *Column makeEmpty();
+    /// Moves a component to the end of another column of the same kind. The last one fills the gap.
+    void moveTo(usize row, *var Column other) var;
+    void remove(usize row) var;
+}
+
+struct ColumnOf<T : Sendable> : Column
+{
+    List<T> items = [];
+
+    public usize kind()
+    {
+        return kindOf<T>();
+    }
+
+    public raw *var void list() var
+    {
+        return &var items;
+    }
+
+    public own *Column makeEmpty()
+    {
+        return new ColumnOf<T> {};
+    }
+
+    public void moveTo(usize row, *var Column other) var
+    {
+        (unsafe itemsOf<T>(other)).add(items.swapRemoveAt(row));
+    }
+
+    public void remove(usize row) var
+    {
+        _ = items.swapRemoveAt(row);
+    }
+}
+
+/// The components in a column whose kind is known.
+unsafe *var List<T> itemsOf<T : Sendable>(*var Column column)
+{
+    return unsafe &var *bitCast<raw *var List<T>>(column.list());
+}
+
+/// Stands where a system asks for less than four components.
+public struct Nothing
+{
+}
+
+/// The objects that have the same kinds of components.
+public struct Table
+{
+    List<own *Column> columns = []; // In the order of their kinds.
+    public List<ObjectId> objects = [];
+
+    ?*var Column find(usize kind) var
+    {
+        for (var column in columns)
+        {
+            if (column.kind() == kind)
+            {
+                return column;
+            }
+        }
+        return null;
+    }
+
+    /// The address of the first component of a kind.
+    ?raw *var T start<T : Sendable>() var
+    {
+        if (kindOf<T>() == kindOf<Nothing>())
+        {
+            return unsafe bitCast<raw *var T>(sizeOf<usize>());
+        }
+        if (kindOf<T>() == kindOf<ObjectId>())
+        {
+            return unsafe bitCast<raw *var T>((&var objects[..]).pointer);
+        }
+        val column = find(kindOf<T>()) ?? return null;
+        return (&var (unsafe itemsOf<T>(column))[..]).pointer;
+    }
+
+    /// Calls the function for these rows, if the table has all four kinds.
+    public unsafe void walk<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(usize first, usize end,
+        void(raw *var A, raw *var B, raw *var C, raw *var D) work) var
+    {
+        val a = start<A>() ?? return;
+        val b = start<B>() ?? return;
+        val c = start<C>() ?? return;
+        val d = start<D>() ?? return;
+        for (i in cast<isize>(first)..cast<isize>(end))
+        {
+            unsafe work(offset(a, i), offset(b, i), offset(c, i), offset(d, i));
+        }
+    }
+
+    /// Whether it has exactly these kinds, which are in order.
+    bool hasOnly([]usize kinds)
+    {
+        if (columns.length != kinds.length)
+        {
+            return false;
+        }
+        for (i, column in columns)
+        {
+            if (column.kind() != kinds[i])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+// ----------------------------------------------------------------------- world
+
+/// All objects of a scene.
+public struct World
+{
+    List<Home> homes = [];
+    List<uint32> unused = [];
+    public List<own *Table> tables = [];
+
+    public usize objectCount => homes.length - unused.length;
+
+    // ------------------------------------------------------- making and removing
+
+    public ObjectId add<A : Sendable>(own A a) var
+    {
+        var kinds = [kindOf<A>()];
+        val table = tableFor(&var kinds[..], () => [new ColumnOf<A> {}]);
+        unsafe
+        {
+            put(table, a);
+        }
+        return settle(table);
+    }
+
+    public ObjectId add<A : Sendable, B : Sendable>(own A a, own B b) var
+    {
+        var kinds = [kindOf<A>(), kindOf<B>()];
+        val table = tableFor(&var kinds[..], () => [new ColumnOf<A> {}, new ColumnOf<B> {}]);
+        unsafe
+        {
+            put(table, a);
+            put(table, b);
+        }
+        return settle(table);
+    }
+
+    public ObjectId add<A : Sendable, B : Sendable, C : Sendable>(own A a, own B b, own C c) var
+    {
+        var kinds = [kindOf<A>(), kindOf<B>(), kindOf<C>()];
+        val table = tableFor(&var kinds[..], 
+            () => [new ColumnOf<A> {}, new ColumnOf<B> {}, new ColumnOf<C> {}]);
+        unsafe
+        {
+            put(table, a);
+            put(table, b);
+            put(table, c);
+        }
+        return settle(table);
+    }
+
+    public bool has(ObjectId object)
+    {
+        return object.index < homes.length && homes[object.index].generation == object.generation;
+    }
+
+    /// Ends the object. Returns false if it was gone already.
+    @optionalResult
+    public bool remove(ObjectId object) var
+    {
+        if (!has(object))
+        {
+            return false;
+        }
+        val home = homes[object.index];
+        for (var column in tables[home.table].columns)
+        {
+            column.remove(home.row);
+        }
+        leave(home);
+        homes[object.index].generation += 1;
+        unused.add(object.index);
+        return true;
+    }
+
+    // ----------------------------------------------------- components of one object
+
+    public ?*T get<T : Sendable>(ObjectId object) var
+    {
+        return change<T>(object);
+    }
+
+    public ?*var T change<T : Sendable>(ObjectId object) var
+    {
+        if (!has(object))
+        {
+            return null;
+        }
+        val home = homes[object.index];
+        val start = tables[home.table].start<T>() ?? return null;
+        return unsafe &var *offset(start, cast<isize>(home.row));
+    }
+
+    /// Gives a component to an object, or exchanges the one that it has.
+    public void give<T : Sendable>(ObjectId object, own T component) var
+    {
+        if (!has(object))
+        {
+            return;
+        }
+        val kind = kindOf<T>();
+        val home = homes[object.index];
+        if (tables[home.table].start<T>() != null)
+        {
+            *(change<T>(object) ?? return) = component;
+            return;
+        }
+        var List<usize> kinds = [];
+        for (column in tables[home.table].columns)
+        {
+            kinds.add(column.kind());
+        }
+        kinds.add(kind);
+        kinds.sort();
+        val target = moveObject(object, home, kinds[..], () => new ColumnOf<T> {});
+        unsafe
+        {
+            put(target, component);
+        }
+    }
+
+    /// Takes a component away from an object.
+    public void take<T : Sendable>(ObjectId object) var
+    {
+        if (!has(object))
+        {
+            return;
+        }
+        val home = homes[object.index];
+        if (tables[home.table].start<T>() == null)
+        {
+            return;
+        }
+        var List<usize> kinds = [];
+        for (column in tables[home.table].columns)
+        {
+            if (column.kind() != kindOf<T>())
+            {
+                kinds.add(column.kind());
+            }
+        }
+        _ = moveObject(object, home, kinds[..], () => panic("no new kind"));
+    }
+
+    // ------------------------------------------------------------------- systems
+
+    /// Calls the function for each object that has these components. Those with `var` come
+    /// first and can be changed. An `ObjectId` is the object itself.
+    ///
+    ///     world.forEach((var Place place, Speed speed) => { place.value += speed.value * seconds; });
+    public void forEach<A : Sendable>(void(A) work) var
+    {
+        forRows<A, Nothing, Nothing, Nothing>((a, _, _, _) => { unsafe work(*a); });
+    }
+
+    public void forEach<A : Sendable>(void(var A) work) var
+    {
+        forRows<A, Nothing, Nothing, Nothing>((a, _, _, _) => { unsafe work(var *a); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable>(void(A, B) work) var
+    {
+        forRows<A, B, Nothing, Nothing>((a, b, _, _) => { unsafe work(*a, *b); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable>(void(var A, B) work) var
+    {
+        forRows<A, B, Nothing, Nothing>((a, b, _, _) => { unsafe work(var *a, *b); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable>(void(var A, var B) work) var
+    {
+        forRows<A, B, Nothing, Nothing>((a, b, _, _) => { unsafe work(var *a, var *b); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable>(void(A, B, C) work) var
+    {
+        forRows<A, B, C, Nothing>((a, b, c, _) => { unsafe work(*a, *b, *c); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable>(void(var A, B, C) work) var
+    {
+        forRows<A, B, C, Nothing>((a, b, c, _) => { unsafe work(var *a, *b, *c); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable>(void(var A, var B, C) work) var
+    {
+        forRows<A, B, C, Nothing>((a, b, c, _) => { unsafe work(var *a, var *b, *c); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable>(void(var A, var B, var C) work) var
+    {
+        forRows<A, B, C, Nothing>((a, b, c, _) => { unsafe work(var *a, var *b, var *c); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(void(A, B, C, D) work) var
+    {
+        forRows<A, B, C, D>((a, b, c, d) => { unsafe work(*a, *b, *c, *d); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(void(var A, B, C, D) work) var
+    {
+        forRows<A, B, C, D>((a, b, c, d) => { unsafe work(var *a, *b, *c, *d); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(void(var A, var B, C, D) work) var
+    {
+        forRows<A, B, C, D>((a, b, c, d) => { unsafe work(var *a, var *b, *c, *d); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(void(var A, var B, var C, D) work) var
+    {
+        forRows<A, B, C, D>((a, b, c, d) => { unsafe work(var *a, var *b, var *c, *d); });
+    }
+
+    public void forEach<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(void(var A, var B, var C, var D) work) var
+    {
+        forRows<A, B, C, D>((a, b, c, d) => { unsafe work(var *a, var *b, var *c, var *d); });
+    }
+
+    void forRows<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(void(raw *var A, raw *var B, raw *var C, raw *var D) work) var
+    {
+        requireDifferent([kindOf<A>(), kindOf<B>(), kindOf<C>(), kindOf<D>()]);
+        for (var table in tables)
+        {
+            unsafe table.walk(0, table.objects.length, work);
+        }
+    }
+
+    // ----------------------------------------------------------------- the inside
+
+    usize findTable([]usize kinds)
+    {
+        for (i, table in tables)
+        {
+            if (table.hasOnly(kinds))
+            {
+                return i;
+            }
+        }
+        return tables.length;
+    }
+
+    /// The table for these kinds, whose columns come from the function if there is none yet.
+    usize tableFor([]var usize kinds, List<own *Column>() makeColumns) var
+    {
+        kinds.sort();
+        val found = findTable(kinds);
+        if (found == tables.length)
+        {
+            requireDifferent(kinds);
+            tables.add(new Table { columns = inOrder(makeColumns()) });
+        }
+        return found;
+    }
+
+    void put<T : Sendable>(usize table, own T component) var
+    {
+        val column = tables[table].find(kindOf<T>()) ?? panic("the table has no such column");
+        (unsafe itemsOf<T>(column)).add(component);
+    }
+
+    /// Gives a number to the object whose components were put into a table.
+    ObjectId settle(usize table) var
+    {
+        val row = cast<uint32>(tables[table].objects.length);
+        val index = unused.removeLast() ?? cast<uint32>(homes.length);
+        if (index == homes.length)
+        {
+            homes.add(Home { generation = 0, table = 0, row = 0 });
+        }
+        val home = &var homes[index];
+        home.table = cast<uint32>(table);
+        home.row = row;
+        val object = ObjectId { index = index, generation = home.generation };
+        tables[table].objects.add(object);
+        return object;
+    }
+
+    /// Closes the gap in a table whose columns have lost this row already.
+    void leave(Home home) var
+    {
+        val objects = &var tables[home.table].objects;
+        _ = objects.swapRemoveAt(home.row);
+        if (home.row < objects.length)
+        {
+            val moved = objects[home.row].index;
+            homes[moved].row = home.row;
+        }
+    }
+
+    /// Moves an object to the table for these kinds.
+    usize moveObject(ObjectId object, Home home, []usize kinds, own *Column() makeColumn) var
+    {
+        val target = findTable(kinds);
+        if (target == tables.length)
+        {
+            var List<own *Column> columns = [];
+            for (column in tables[home.table].columns)
+            {
+                if (kinds.contains(column.kind()))
+                {
+                    columns.add(column.makeEmpty());
+                }
+            }
+            if (columns.length < kinds.length)
+            {
+                columns.add(makeColumn());
+            }
+            tables.add(new Table { columns = inOrder(columns) });
+        }
+        // These are two tables, because the kinds are not the same.
+        raw *var Table second = &var *tables[target];
+        val to = unsafe &var *second;
+        val from = &var *tables[home.table];
+        for (var column in from.columns)
+        {
+            val other = to.find(column.kind());
+            if (other != null)
+            {
+                column.moveTo(home.row, other);
+            }
+            else
+            {
+                column.remove(home.row);
+            }
+        }
+        val row = to.objects.length;
+        to.objects.add(object);
+        leave(home);
+        homes[object.index].table = cast<uint32>(target);
+        homes[object.index].row = cast<uint32>(row);
+        return target;
+    }
+}
+
+List<own *Column> inOrder(own List<own *Column> columns)
+{
+    var sorted = columns;
+    sorted.sortBy((a, b) => a.kind() < b.kind());
+    return sorted;
+}
+
+public void requireDifferent([]usize kinds)
+{
+    for (i, kind in kinds)
+    {
+        if (kind != kindOf<Nothing>() && kinds[i + 1..].contains(kind))
+        {
+            panic("the same kind of component twice");
+        }
+    }
+}

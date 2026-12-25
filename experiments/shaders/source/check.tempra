@@ -1,0 +1,928 @@
+// Finds out what every name and value in a shader is, and reports what does not fit.
+
+import program;
+import std.math;
+import syntax;
+
+enum State
+{
+    New,
+    Busy,
+    Done,
+}
+
+ref struct Source
+{
+    *syntax.Node node;
+    str file;
+    bool isInMaterial;
+    State state = .New;
+    usize index = 0; ///< In the program.
+}
+
+struct Known
+{
+    string name;
+    usize local;
+}
+
+/// The function that is being checked.
+struct Body
+{
+    program.Function function;
+    List<Known> names = [];
+    usize source;
+    usize loops = 0;
+}
+
+/// Puts the files of a shader together: the functions of the engine, one pass and one material.
+public syntax.Error!program.Program check([]syntax.Node files)
+{
+    var checker = Checker {};
+    for (file in files)
+    {
+        for (declaration in file.parts)
+        {
+            if (declaration.kind == .Data)
+            {
+                if (checker.result.data.any((each) => each.name == declaration.text))
+                {
+                    fail .At(file.text.clone(), declaration.line, "there are two '{declaration.text}'");
+                }
+                checker.result.data.add(program.Data { name = declaration.text.clone() });
+            }
+        }
+    }
+    for (file in files)
+    {
+        try checker.collect(&file);
+    }
+    val corner = try checker.stage("corner", files);
+    val pixel = try checker.stage("pixel", files);
+    var result = checker.result;
+    result.corner = corner;
+    result.pixel = pixel;
+    try checkStages(result, files);
+    return result;
+}
+
+syntax.Error!void checkStages(program.Program result, []syntax.Node files)
+{
+    val corner = &result.functions[result.corner];
+    val pixel = &result.functions[result.pixel];
+    val file = files[files.length - 1].text.clone();
+    if (corner.usesTextures)
+    {
+        fail .At(file, 1, "'corner' cannot use '.at' of a texture, because it does not know how large it is on the screen");
+    }
+    if (corner.parameterCount != 1 || corner.locals[0].form != .Int)
+    {
+        fail .At(file, 1, "'corner' takes one int, the number of the corner");
+    }
+    if (pixel.parameterCount != 1 || pixel.locals[0].form != corner.result || pixel.result != .Color)
+    {
+        fail .At(file, 1, "'pixel' takes what 'corner' returns, and returns a Color");
+    }
+    val index = switch (corner.result)
+    {
+        .Data(index) => index,
+        else => fail .At(file, 1, "'corner' returns data with a Vector4 called 'screen'"),
+    };
+    var hasScreen = false;
+    for (field in result.data[index].fields)
+    {
+        hasScreen = hasScreen || (field.name == "screen" && field.form == .Vector4);
+        val length = program.lengthOf(field.form);
+        if (length == 0 || field.form == .Int)
+        {
+            fail .At(file, 1, "'{field.name}' cannot go from corners to pixels, only numbers with a fraction and vectors can");
+        }
+    }
+    if (!hasScreen)
+    {
+        fail .At(file, 1, "'corner' returns data with a Vector4 called 'screen'");
+    }
+}
+
+ref struct Checker
+{
+    program.Program result = program.Program {};
+    List<Source> sources = [];
+    List<Known> blockNames = []; ///< Fields of the pass that are data, with the number of their block.
+    ?usize materialBlock = null;
+
+    // ----------------------------------------------------------- declarations
+
+    syntax.Error!void collect(*syntax.Node file) var
+    {
+        for (declaration in file.parts)
+        {
+            switch (declaration.kind)
+            {
+                .Data =>
+                {
+                    val index = result.data.findWhere((each) => each.name == declaration.text) ?? 0;
+                    for (field in declaration.parts)
+                    {
+                        if (field.kind != .Field)
+                        {
+                            fail .At(file.text.clone(), field.line, "data has no functions here");
+                        }
+                        val made = try readField(file.text, &field);
+                        result.data[index].fields.add(made);
+                    }
+                }
+                .Function => try addSource(file.text, &declaration, false),
+                .Pass, .Material => try collectGroup(file.text, &declaration),
+                else =>
+                {
+                }
+            }
+        }
+    }
+
+    syntax.Error!void addSource(str file, *syntax.Node node, bool isInMaterial) var
+    {
+        if (sources.any((each) => each.node.text == node.text) || builtinCalled(node.text) != null)
+        {
+            fail .At(string(file), node.line, "there is a function '{node.text}' already");
+        }
+        sources.add(Source { node = node, file = file, isInMaterial = isInMaterial });
+    }
+
+    syntax.Error!void collectGroup(str file, *syntax.Node group) var
+    {
+        val isMaterial = group.kind == .Material;
+        var numbers = program.Block { name = group.text.clone() };
+        for (part in group.parts)
+        {
+            if (part.kind == .Function)
+            {
+                try addSource(file, &part, isMaterial);
+                continue;
+            }
+            val field = try readField(file, &part);
+            switch (field.form)
+            {
+                .Texture => result.textures.add(field.name.clone()),
+                .Data(index) =>
+                {
+                    if (isMaterial)
+                    {
+                        fail .At(string(file), part.line, "a material has numbers, vectors, colors and textures");
+                    }
+                    var block = program.Block { name = field.name.clone() };
+                    for (each in result.data[index].fields)
+                    {
+                        place(var block, program.Field { name = each.name.clone(), form = each.form });
+                    }
+                    blockNames.add(Known { name = field.name.clone(), local = result.blocks.length });
+                    result.blocks.add(block);
+                }
+                else => place(var numbers, field),
+            }
+        }
+        if (isMaterial)
+        {
+            materialBlock = result.blocks.length;
+            result.blocks.add(numbers);
+        }
+        else if (!numbers.fields.isEmpty)
+        {
+            fail .At(string(file), group.line, "a pass keeps its numbers in data");
+        }
+    }
+
+    syntax.Error!program.Field readField(str file, *syntax.Node node) var
+    {
+        val wanted = try typeCalled(file, &node.parts[0]);
+        var made = program.Field { name = node.text.clone(), form = wanted };
+        if (node.parts.length > 1)
+        {
+            var nobody = Body { function = program.Function { name = "", result = .Nothing }, source = 0 };
+            val given = try valueOf(var nobody, file, &node.parts[1]);
+            if (!isFixed(given))
+            {
+                fail .At(string(file), node.line, "the value of a field has to be fixed");
+            }
+            made.value = try fitted(file, node.line, given, wanted);
+        }
+        return made;
+    }
+
+    syntax.Error!program.Form typeCalled(str file, *syntax.Node node)
+    {
+        val index = result.data.findWhere((each) => each.name == node.text);
+        return switch (node.text[..])
+        {
+            "bool" => .Bool,
+            "int" => .Int,
+            "float" => .Float,
+            "Vector2" => .Vector2,
+            "Vector3" => .Vector3,
+            "Vector4" => .Vector4,
+            "Color" => .Color,
+            "Matrix" => .Matrix,
+            "Texture" => .Texture,
+            else => .Data(index ?? fail .At(string(file), node.line, "there is no type '{node.text}' for shaders")),
+        };
+    }
+
+    // -------------------------------------------------------------- functions
+
+    syntax.Error!usize stage(str name, []syntax.Node files) var
+    {
+        val source = sources.findWhere((each) => each.node.text == name) ??
+            fail .At(files[files.length - 1].text.clone(), 1, "the pass has no function '{name}'");
+        return try function(source);
+    }
+
+    /// Checks a function when it is needed first, and returns its number in the program.
+    syntax.Error!usize function(usize source) var
+    {
+        val node = sources[source].node;
+        val file = sources[source].file;
+        if (sources[source].state == .Done)
+        {
+            return sources[source].index;
+        }
+        if (sources[source].state == .Busy)
+        {
+            fail .At(string(file), node.line, "'{node.text}' calls itself, which graphics cards cannot do");
+        }
+        sources[source].state = .Busy;
+        var body = Body { function = program.Function { name = node.text.clone(), result = try typeCalled(file, &node.parts[0]) }, source = source };
+        val last = node.parts.length - 1;
+        for (i in 1..last)
+        {
+            val parameter = &node.parts[i];
+            val wanted = try typeCalled(file, &parameter.parts[0]);
+            _ = try newLocal(var body, file, parameter.line, parameter.text, wanted, false);
+        }
+        body.function.parameterCount = last - 1;
+        val steps = try stepsOf(var body, &node.parts[last]);
+        if (!alwaysReturns(steps))
+        {
+            fail .At(string(file), node.line, "'{node.text}' can end without a result");
+        }
+        body.function.body = steps;
+        sources[source].state = .Done;
+        sources[source].index = result.functions.length;
+        result.functions.add(body.function);
+        return result.functions.length - 1;
+    }
+
+    syntax.Error!usize newLocal(var Body body, str file, uint32 line, str name, program.Form form, bool canChange)
+    {
+        if (body.names.any((each) => each.name == name))
+        {
+            fail .At(string(file), line, "there is a '{name}' here already");
+        }
+        body.names.add(Known { name = string(name), local = body.function.locals.length });
+        body.function.locals.add(program.Local { name = string(name), form = form, canChange = canChange });
+        return body.function.locals.length - 1;
+    }
+
+    syntax.Error!List<program.Step> stepsOf(var Body body, *syntax.Node block) var
+    {
+        val before = body.names.length;
+        var List<program.Step> steps = [];
+        for (node in block.parts)
+        {
+            steps.add(try stepOf(var body, &node));
+        }
+        body.names.shorten(before);
+        return steps;
+    }
+
+    syntax.Error!program.Step stepOf(var Body body, *syntax.Node node) var
+    {
+        val file = sources[body.source].file;
+        switch (node.kind)
+        {
+            .Val, .Var =>
+            {
+                val given = try valueOf(var body, file, &node.parts[0]);
+                val local = try newLocal(var body, file, node.line, node.text, given.form, node.kind == .Var);
+                return .Declare(local, given);
+            }
+            .Typed =>
+            {
+                val wanted = try typeCalled(file, &node.parts[0]);
+                val given = try fitted(file, node.line, try valueOf(var body, file, &node.parts[1]), wanted);
+                return .Declare(try newLocal(var body, file, node.line, node.text, wanted, true), given);
+            }
+            .Assignment =>
+            {
+                val target = try valueOf(var body, file, &node.parts[0]);
+                try requirePlace(body, file, node.line, target);
+                var given = try valueOf(var body, file, &node.parts[1]);
+                if (node.text != "=")
+                {
+                    given = try both(file, node.line, node.text[..1], try valueOf(var body, file, &node.parts[0]), given);
+                }
+                val wanted = target.form;
+                return .Assign(target, try fitted(file, node.line, given, wanted));
+            }
+            .If =>
+            {
+                val condition = try conditionOf(var body, file, &node.parts[0]);
+                val then = try stepsOf(var body, &node.parts[1]);
+                var List<program.Step> otherwise = [];
+                if (node.parts.length > 2)
+                {
+                    if (node.parts[2].kind == .If)
+                    {
+                        otherwise.add(try stepOf(var body, &node.parts[2]));
+                    }
+                    else
+                    {
+                        otherwise = try stepsOf(var body, &node.parts[2]);
+                    }
+                }
+                return .If(condition, then, otherwise);
+            }
+            .For =>
+            {
+                val first = try fitted(file, node.line, try valueOf(var body, file, &node.parts[0]), .Int);
+                val end = try fitted(file, node.line, try valueOf(var body, file, &node.parts[1]), .Int);
+                val before = body.names.length;
+                val local = try newLocal(var body, file, node.line, node.text, .Int, false);
+                body.loops += 1;
+                val steps = try stepsOf(var body, &node.parts[2]);
+                body.loops -= 1;
+                body.names.shorten(before);
+                return .For(local, first, end, steps);
+            }
+            .While =>
+            {
+                val condition = try conditionOf(var body, file, &node.parts[0]);
+                body.loops += 1;
+                val steps = try stepsOf(var body, &node.parts[1]);
+                body.loops -= 1;
+                return .While(condition, steps);
+            }
+            .Return =>
+            {
+                val wanted = body.function.result;
+                return .Return(try fitted(file, node.line, try valueOf(var body, file, &node.parts[0]), wanted));
+            }
+            .Discard => return .Discard,
+            .Break, .Continue =>
+            {
+                if (body.loops == 0)
+                {
+                    fail .At(string(file), node.line, "this is only possible in a loop");
+                }
+                return if (node.kind == .Break) .Break else .Continue;
+            }
+            else => fail .At(string(file), node.line, "a block cannot stand alone"),
+        }
+    }
+
+    syntax.Error!void requirePlace(Body body, str file, uint32 line, program.Value target)
+    {
+        switch (target.what)
+        {
+            .Local(index) =>
+            {
+                if (!body.function.locals[index].canChange)
+                {
+                    fail .At(string(file), line, "'{body.function.locals[index].name}' cannot change; write 'var' where it begins");
+                }
+                return;
+            }
+            .Field(_) => return try requirePlace(body, file, line, target.parts[0]),
+            .Letters(count, _) =>
+            {
+                if (count == 1)
+                {
+                    return try requirePlace(body, file, line, target.parts[0]);
+                }
+            }
+            else =>
+            {
+            }
+        }
+        fail .At(string(file), line, "this cannot be changed");
+    }
+
+    // ----------------------------------------------------------------- values
+
+    syntax.Error!program.Value conditionOf(var Body body, str file, *syntax.Node node) var
+    {
+        return try fitted(file, node.line, try valueOf(var body, file, node), .Bool);
+    }
+
+    syntax.Error!program.Value valueOf(var Body body, str file, *syntax.Node node) var
+    {
+        switch (node.kind)
+        {
+            .Whole => return program.Value { form = .Int, what = .Whole(node.text.parse<int32>() catch (_)
+                fail .At(string(file), node.line, "this number is too large")) },
+            .Number => return program.Value { form = .Float, what = .Number(node.text.parse<float32>() catch (_) 0) },
+            .True => return program.Value { form = .Bool, what = .Truth(true) },
+            .False => return program.Value { form = .Bool, what = .Truth(false) },
+            .Text => return try colorOf(file, node),
+            .Name => return try named(body, file, node),
+            .Member => return try memberOf(var body, file, node),
+            .Call => return try callOf(var body, file, node),
+            .New => return try dataOf(var body, file, node),
+            .Choice =>
+            {
+                val condition = try conditionOf(var body, file, &node.parts[0]);
+                var first = try valueOf(var body, file, &node.parts[1]);
+                var second = try valueOf(var body, file, &node.parts[2]);
+                try level(file, node.line, var first, var second);
+                val form = first.form;
+                if (program.lengthOf(form) == 0 && form != .Bool)
+                {
+                    fail .At(string(file), node.line, "this kind of value needs an 'if' statement");
+                }
+                return program.Value { form = form, what = .Choice, parts = [condition, first, second] };
+            }
+            .Unary =>
+            {
+                if (node.text == "!")
+                {
+                    val part = try conditionOf(var body, file, &node.parts[0]);
+                    return program.Value { form = .Bool, what = .Not, parts = [part] };
+                }
+                val part = try valueOf(var body, file, &node.parts[0]);
+                val form = part.form;
+                if (program.lengthOf(form) == 0)
+                {
+                    fail .At(string(file), node.line, "'-' needs a number or a vector");
+                }
+                return program.Value { form = form, what = .Negative, parts = [part] };
+            }
+            .Binary =>
+            {
+                val first = try valueOf(var body, file, &node.parts[0]);
+                val second = try valueOf(var body, file, &node.parts[1]);
+                return try both(file, node.line, node.text, first, second);
+            }
+            else => fail .At(string(file), node.line, "this is not a value"),
+        }
+    }
+
+    syntax.Error!program.Value named(Body body, str file, *syntax.Node node)
+    {
+        val known = body.names.findWhere((each) => each.name == node.text);
+        if (known != null)
+        {
+            val local = body.names[known].local;
+            return program.Value { form = body.function.locals[local].form, what = .Local(local) };
+        }
+        val block = materialBlock;
+        if (block != null && !sources.isEmpty && sources[body.source].isInMaterial)
+        {
+            val field = result.blocks[block].fields.findWhere((each) => each.name == node.text);
+            if (field != null)
+            {
+                return program.Value { form = result.blocks[block].fields[field].form, what = .Uniform(block, field) };
+            }
+        }
+        if (result.textures.contains(node.text) || blockNames.any((each) => each.name == node.text))
+        {
+            fail .At(string(file), node.line, "'{node.text}' is not a value of its own, only its parts are");
+        }
+        fail .At(string(file), node.line, "there is no '{node.text}' here");
+    }
+
+    syntax.Error!program.Value memberOf(var Body body, str file, *syntax.Node node) var
+    {
+        val owner = &node.parts[0];
+        val name = &node.text;
+        if (owner.kind == .Name && !body.names.any((each) => each.name == owner.text))
+        {
+            val known = blockNames.findWhere((each) => each.name == owner.text);
+            if (known != null)
+            {
+                val block = blockNames[known].local;
+                val field = result.blocks[block].fields.findWhere((each) => each.name == *name) ??
+                    fail .At(string(file), node.line, "'{owner.text}' has no '{*name}'");
+                return program.Value { form = result.blocks[block].fields[field].form, what = .Uniform(block, field) };
+            }
+        }
+        val whole = try valueOf(var body, file, owner);
+        switch (whole.form)
+        {
+            .Data(index) =>
+            {
+                val field = result.data[index].fields.findWhere((each) => each.name == *name) ??
+                    fail .At(string(file), node.line, "'{result.data[index].name}' has no '{*name}'");
+                return program.Value { form = result.data[index].fields[field].form, what = .Field(field), parts = [whole] };
+            }
+            else =>
+            {
+            }
+        }
+        val length = program.lengthOf(whole.form);
+        val isColor = whole.form == .Color;
+        val letters = if (isColor) "rgba" else "xyzw";
+        var [4]uint8 found = [0; 4];
+        for (i, letter in *name)
+        {
+            val index = indexOf(letters, letter);
+            if (length < 2 || index == null || index >= length || name.length > 4)
+            {
+                fail .At(string(file), node.line, "there is no '{*name}' here");
+            }
+            found[i] = cast<uint8>(index);
+        }
+        val form = switch (name.length)
+        {
+            1 => program.Form.Float,
+            2 => program.Form.Vector2,
+            3 => program.Form.Vector3,
+            else => whole.form,
+        };
+        return program.Value { form = form, what = .Letters(name.length, found), parts = [whole] };
+    }
+
+    syntax.Error!program.Value dataOf(var Body body, str file, *syntax.Node node) var
+    {
+        val index = result.data.findWhere((each) => each.name == node.text) ??
+            fail .At(string(file), node.line, "there is no data '{node.text}'");
+        var List<?program.Value> given = [];
+        for (_ in result.data[index].fields)
+        {
+            given.add(null);
+        }
+        for (setting in node.parts)
+        {
+            val field = result.data[index].fields.findWhere((each) => each.name == setting.text) ??
+                fail .At(string(file), setting.line, "'{node.text}' has no '{setting.text}'");
+            if (given[field] != null)
+            {
+                fail .At(string(file), setting.line, "'{setting.text}' is there twice");
+            }
+            val wanted = result.data[index].fields[field].form;
+            given[field] = try fitted(file, setting.line, try valueOf(var body, file, &setting.parts[0]), wanted);
+        }
+        var made = program.Value { form = .Data(index), what = .Make };
+        for (i, var each in given)
+        {
+            val field = &result.data[index].fields[i];
+            val part = exchange(var each, null) ?? copyOf(field.value) ??
+                fail .At(string(file), node.line, "'{field.name}' needs a value");
+            made.parts.add(part);
+        }
+        return made;
+    }
+
+    syntax.Error!program.Value callOf(var Body body, str file, *syntax.Node node) var
+    {
+        val called = &node.parts[0];
+        if (called.kind == .Member && called.text == "at" && called.parts[0].kind == .Name)
+        {
+            val texture = result.textures.findWhere((each) => each == called.parts[0].text) ??
+                fail .At(string(file), node.line, "there is no texture '{called.parts[0].text}'");
+            if (node.parts.length != 2)
+            {
+                fail .At(string(file), node.line, "'at' takes one Vector2");
+            }
+            val place = try fitted(file, node.line, try valueOf(var body, file, &node.parts[1]), .Vector2);
+            body.function.usesTextures = true;
+            return program.Value { form = .Color, what = .Sample(texture), parts = [place] };
+        }
+        if (called.kind != .Name)
+        {
+            fail .At(string(file), node.line, "this cannot be called");
+        }
+        var List<program.Value> given = [];
+        for (i in 1..node.parts.length)
+        {
+            given.add(try valueOf(var body, file, &node.parts[i]));
+        }
+        switch (called.text[..])
+        {
+            "Vector2" => return try vectorOf(file, node.line, .Vector2, given),
+            "Vector3" => return try vectorOf(file, node.line, .Vector3, given),
+            "Vector4" => return try vectorOf(file, node.line, .Vector4, given),
+            "Color" => return try vectorOf(file, node.line, .Color, given),
+            "int", "float" =>
+            {
+                if (given.length != 1 || program.lengthOf(given[0].form) != 1)
+                {
+                    fail .At(string(file), node.line, "'{called.text}' takes one number");
+                }
+                val wanted = if (called.text == "int") program.Form.Int else program.Form.Float;
+                if (given[0].form == wanted)
+                {
+                    return given[0].clone();
+                }
+                return program.Value { form = wanted, what = .Convert, parts = given };
+            }
+            else =>
+            {
+            }
+        }
+        val builtin = builtinCalled(called.text);
+        if (builtin != null)
+        {
+            return try builtinOf(file, node.line, called.text, builtin, given);
+        }
+        val source = sources.findWhere((each) => each.node.text == called.text) ??
+            fail .At(string(file), node.line, "there is no function '{called.text}'");
+        val target = try function(source);
+        val count = result.functions[target].parameterCount;
+        if (count != given.length)
+        {
+            fail .At(string(file), node.line, "'{called.text}' takes {count} values, and {given.length} are given");
+        }
+        body.function.usesTextures = body.function.usesTextures || result.functions[target].usesTextures;
+        var made = program.Value { form = result.functions[target].result, what = .Call(target) };
+        for (i, one in given)
+        {
+            val each = one.clone();
+            made.parts.add(try fitted(file, node.line, each, result.functions[target].locals[i].form));
+        }
+        return made;
+    }
+}
+
+// --------------------------------------------------------------------- helpers
+
+/// Adds a field to a block, at the first place that suits it.
+void place(var program.Block block, own program.Field field)
+{
+    val end = block.end();
+    val alignment = program.alignmentOfType(field.form);
+    block.offsets.add((end + alignment - 1) / alignment * alignment);
+    block.fields.add(field);
+    block.size = (block.end() + 15) / 16 * 16;
+}
+
+/// Whether every way through these steps ends the function.
+bool alwaysReturns([]program.Step steps)
+{
+    if (steps.isEmpty)
+    {
+        return false;
+    }
+    return switch (steps[steps.length - 1])
+    {
+        .Return(_), .Discard => true,
+        .If(_, then, otherwise) => alwaysReturns(then) && alwaysReturns(otherwise),
+        else => false,
+    };
+}
+
+bool isFixed(program.Value value)
+{
+    return switch (value.what)
+    {
+        .Whole(_), .Number(_), .Truth(_) => true,
+        .Make, .Negative, .Convert => value.parts.all((each) => isFixed(each)),
+        else => false,
+    };
+}
+
+?program.Value copyOf(?program.Value value)
+{
+    return if (value == null) null else value.clone();
+}
+
+program.Value number(float32 value)
+{
+    return program.Value { form = .Float, what = .Number(value) };
+}
+
+/// The value as a type that is needed.
+syntax.Error!program.Value fitted(str file, uint32 line, own program.Value value, program.Form wanted)
+{
+    if (value.form == wanted)
+    {
+        return value;
+    }
+    if (value.form == .Int && wanted == .Float)
+    {
+        switch (value.what)
+        {
+            .Whole(whole) => return number(cast<float32>(whole)),
+            else => return program.Value { form = .Float, what = .Convert, parts = [value] },
+        }
+    }
+    fail .At(string(file), line, "expected {nameOf(wanted)}, found {nameOf(value.form)}");
+}
+
+string nameOf(program.Form form)
+{
+    return switch (form)
+    {
+        .Nothing => "nothing",
+        .Bool => "a bool",
+        .Int => "an int",
+        .Float => "a float",
+        .Data(_) => "other data",
+        .Vector2 => "a Vector2",
+        .Vector3 => "a Vector3",
+        .Vector4 => "a Vector4",
+        .Color => "a Color",
+        .Matrix => "a Matrix",
+        .Texture => "a texture",
+    };
+}
+
+/// Makes both values the same type if one is a whole number.
+syntax.Error!void level(str file, uint32 line, var program.Value first, var program.Value second)
+{
+    if (first.form == .Int && second.form == .Float)
+    {
+        first = try fitted(file, line, first.clone(), .Float);
+    }
+    if (second.form == .Int && first.form == .Float)
+    {
+        second = try fitted(file, line, second.clone(), .Float);
+    }
+    if (first.form != second.form)
+    {
+        fail .At(string(file), line, "{nameOf(first.form)} and {nameOf(second.form)} do not go together");
+    }
+}
+
+syntax.Error!program.Value both(str file, uint32 line, str sign, own program.Value left, own program.Value right)
+{
+    val operation = switch (sign)
+    {
+        "+" => program.Operator.Add,
+        "-" => program.Operator.Subtract,
+        "*" => program.Operator.Multiply,
+        "/" => program.Operator.Divide,
+        "%" => program.Operator.Rest,
+        "==" => program.Operator.Equal,
+        "!=" => program.Operator.Unequal,
+        "<" => program.Operator.Less,
+        "<=" => program.Operator.LessOrEqual,
+        ">" => program.Operator.More,
+        ">=" => program.Operator.MoreOrEqual,
+        "&&" => program.Operator.And,
+        else => program.Operator.Or,
+    };
+    var first = left;
+    var second = right;
+    val a = program.lengthOf(first.form);
+    val b = program.lengthOf(second.form);
+    val isMatrix = operation == .Multiply && first.form == .Matrix && second.form == .Vector4;
+    // One number goes with every number of a vector.
+    if (a > 1 && b == 1)
+    {
+        second = try fitted(file, line, second, .Float);
+    }
+    else if (b > 1 && a == 1)
+    {
+        first = try fitted(file, line, first, .Float);
+    }
+    else if (!isMatrix)
+    {
+        try level(file, line, var first, var second);
+    }
+    val form = switch (operation)
+    {
+        .And, .Or => if (first.form == .Bool) program.Form.Bool else program.Form.Nothing,
+        .Equal, .Unequal => if ((a == 1 && b == 1) || first.form == .Bool) program.Form.Bool else program.Form.Nothing,
+        .Less, .LessOrEqual, .More, .MoreOrEqual => if (a == 1 && b == 1) program.Form.Bool else program.Form.Nothing,
+        else => if (isMatrix || b > a) second.form else if (a > 0 && b > 0) first.form else program.Form.Nothing,
+    };
+    if (form == .Nothing)
+    {
+        fail .At(string(file), line, "'{sign}' does not work on {nameOf(first.form)} and {nameOf(second.form)}");
+    }
+    return program.Value { form = form, what = .Both(operation), parts = [first, second] };
+}
+
+syntax.Error!program.Value vectorOf(str file, uint32 line, program.Form form, own List<program.Value> given)
+{
+    val wanted = program.lengthOf(form);
+    var usize count = 0;
+    var made = program.Value { form = form, what = .Make };
+    for (one in given)
+    {
+        val each = one.clone();
+        val length = program.lengthOf(each.form);
+        count += length;
+        if (length == 0)
+        {
+            fail .At(string(file), line, "a vector is made from numbers");
+        }
+        made.parts.add(if (length == 1) try fitted(file, line, each, .Float) else each);
+    }
+    if (count != wanted && !(made.parts.length == 1 && count == 1))
+    {
+        fail .At(string(file), line, "{nameOf(form)} has {wanted} numbers, and {count} are given");
+    }
+    return made;
+}
+
+/// A color as in `"#EEF4FF"`, which counts light the way that eyes do and not as a graphics card does.
+syntax.Error!program.Value colorOf(str file, *syntax.Node node)
+{
+    val wrong = node.text.length != 7 || node.text[0] != '#';
+    var made = program.Value { form = .Color, what = .Make };
+    for (i in 0..3)
+    {
+        val part = if (wrong) null else hexOf(node.text[1 + i * 2..3 + i * 2]);
+        val share = cast<float32>(part ?? fail .At(string(file), node.line, "a color looks like \"#EEF4FF\"")) / 255;
+        made.parts.add(number(if (share <= 0.04045) share / 12.92 else ((share + 0.055) / 1.055).pow(2.4)));
+    }
+    made.parts.add(number(1));
+    return made;
+}
+
+?program.Builtin builtinCalled(str name)
+{
+    return switch (name)
+    {
+        "sin" => .Sin,
+        "cos" => .Cos,
+        "floor" => .Floor,
+        "fract" => .Fract,
+        "abs" => .Abs,
+        "sqrt" => .Sqrt,
+        "exp" => .Exp,
+        "pow" => .Pow,
+        "min" => .Min,
+        "max" => .Max,
+        "clamp" => .Clamp,
+        "mix" => .Mix,
+        "smoothstep" => .Smoothstep,
+        "dot" => .Dot,
+        "length" => .Length,
+        "normalize" => .Normalize,
+        "cross" => .Cross,
+        "reflect" => .Reflect,
+        "hash" => .Hash,
+        else => null,
+    };
+}
+
+syntax.Error!program.Value builtinOf(str file, uint32 line, str name, program.Builtin builtin, own List<program.Value> given)
+{
+    usize wanted = switch (builtin)
+    {
+        .Pow, .Min, .Max, .Dot, .Cross, .Reflect => 2,
+        .Clamp, .Mix, .Smoothstep, .Hash => 3,
+        else => 1,
+    };
+    if (given.length != wanted)
+    {
+        fail .At(string(file), line, "'{name}' takes {wanted} values, and {given.length} are given");
+    }
+    // The type that everything else follows.
+    var form = given[0].form;
+    for (each in given)
+    {
+        if (program.lengthOf(each.form) > program.lengthOf(form) || (each.form == .Float && form == .Int))
+        {
+            form = each.form;
+        }
+    }
+    val length = program.lengthOf(form);
+    val keepsWhole = builtin == .Min || builtin == .Max || builtin == .Clamp || builtin == .Abs || builtin == .Hash;
+    if (form == .Int && !keepsWhole)
+    {
+        form = .Float;
+    }
+    val isVectorOnly = builtin == .Dot || builtin == .Length || builtin == .Normalize || builtin == .Reflect;
+    if (length == 0 || (isVectorOnly && length == 1) || (builtin == .Cross && form != .Vector3) ||
+        (builtin == .Smoothstep && length != 1) || (builtin == .Hash && form != .Int))
+    {
+        fail .At(string(file), line, "'{name}' does not work on {nameOf(form)}");
+    }
+    var List<program.Value> parts = [];
+    for (i, one in given)
+    {
+        val each = one.clone();
+        if (builtin == .Mix && i == 2)
+        {
+            parts.add(try fitted(file, line, each, .Float));
+        }
+        else if (length > 1 && program.lengthOf(each.form) == 1 && !isVectorOnly && builtin != .Cross)
+        {
+            val part = try fitted(file, line, each, .Float);
+            parts.add(program.Value { form = form, what = .Make, parts = [part] });
+        }
+        else
+        {
+            parts.add(try fitted(file, line, each, form));
+        }
+    }
+    val result = switch (builtin)
+    {
+        .Dot, .Length, .Hash => program.Form.Float,
+        else => form,
+    };
+    return program.Value { form = result, what = .Builtin(builtin), parts = parts };
+}
+
+?int32 hexOf(str text)
+{
+    return text.parse<int32>(16) catch (_) null;
+}
+
+?usize indexOf(str letters, char8 letter)
+{
+    return letters.findWhere((each) => each == letter);
+}

@@ -1,0 +1,461 @@
+// Writes a shader in the languages of WebGPU (WGSL) and of Metal. They differ in little, so one
+// writer does both.
+
+import program;
+
+public string webText(program.Program shader)
+{
+    return write(shader, false);
+}
+
+public string metalText(program.Program shader)
+{
+    return write(shader, true);
+}
+
+string write(program.Program shader, bool isMetal)
+{
+    var page = Page {};
+    val writer = Writer { shader = &shader, isMetal = isMetal };
+    writer.head(var page);
+    for (i, function in shader.functions)
+    {
+        Writer { shader = &shader, isMetal = isMetal, current = i }.function(var page, function);
+    }
+    writer.stages(var page);
+    return page.text;
+}
+
+struct Page
+{
+    string text = "";
+    usize depth = 0;
+
+    void line(Format words) var
+    {
+        for (_ in 0..depth)
+        {
+            text.append("    ");
+        }
+        words.writeTo(&var text);
+        text.append("\n");
+    }
+
+    void open() var
+    {
+        line("{{");
+        depth += 1;
+    }
+
+    void close(str end = "") var
+    {
+        depth -= 1;
+        line("}}{end}");
+    }
+}
+
+ref struct Writer
+{
+    *program.Program shader;
+    bool isMetal;
+    usize current = 0; ///< The function.
+
+    /// The one for Metal, or the one for the web.
+    str either(str metal, str web) from metal, web
+    {
+        return if (isMetal) metal else web;
+    }
+
+    string typeOf(program.Form form)
+    {
+        return switch (form)
+        {
+            .Nothing => "void",
+            .Bool => "bool",
+            .Int => string(either("int", "i32")),
+            .Float => string(either("float", "f32")),
+            .Vector2 => string(either("float2", "vec2f")),
+            .Vector3 => string(either("float3", "vec3f")),
+            .Vector4, .Color => string(either("float4", "vec4f")),
+            .Matrix => string(either("float4x4", "mat4x4f")),
+            .Texture => string(either("texture2d<float>", "texture_2d<f32>")),
+            .Data(index) => "{shader.data[index].name}_",
+        };
+    }
+
+    // ----------------------------------------------------------- declarations
+
+    void head(var Page page)
+    {
+        if (isMetal)
+        {
+            page.line("#include <metal_stdlib>");
+            page.line("using namespace metal;");
+        }
+        else
+        {
+            // Vulkan and Metal allow to look at a texture inside of an `if` as well.
+            page.line("diagnostic(off, derivative_uniformity);");
+        }
+        for (i, data in shader.data)
+        {
+            dataType(var page, i, data);
+        }
+        for (i, each in shader.blocks)
+        {
+            blockType(var page, i, each);
+        }
+        if (isMetal)
+        {
+            page.line("struct Engine");
+            page.open();
+            for (i, _ in shader.blocks)
+            {
+                page.line("constant Block{i}* block{i};");
+            }
+            page.line("sampler smooth;");
+            for (i, _ in shader.textures)
+            {
+                page.line("texture2d<float> texture{i};");
+            }
+            page.close(";");
+            page.line("float hashOf(int3 place)");
+            page.open();
+            page.line("uint mixed = (uint(place.x) * 0x8da6b343u) ^ (uint(place.y) * 0xd8163841u) ^ (uint(place.z) * 0xcb1ab31fu);");
+        }
+        else
+        {
+            for (i, _ in shader.blocks)
+            {
+                page.line("@group(0) @binding({i}) var<uniform> block{i}: Block{i};");
+            }
+            page.line("@group(0) @binding({shader.blocks.length}) var smoothly: sampler;");
+            for (i, _ in shader.textures)
+            {
+                page.line("@group(0) @binding({shader.blocks.length + 1 + i}) var texture{i}: texture_2d<f32>;");
+            }
+            page.line("fn hashOf(place: vec3i) -> f32");
+            page.open();
+            page.line("var mixed = (u32(place.x) * 0x8da6b343u) ^ (u32(place.y) * 0xd8163841u) ^ (u32(place.z) * 0xcb1ab31fu);");
+        }
+        page.line("mixed = (mixed ^ (mixed >> 13u)) * 0x5bd1e995u;");
+        page.line("return {either("float", "f32")}((mixed ^ (mixed >> 15u)) >> 8u) / 16777216.0;");
+        page.close();
+    }
+
+    void dataType(var Page page, usize index, program.Data data)
+    {
+        val isPoint = shader.functions[shader.corner].result == .Data(index);
+        page.line("struct {data.name}_");
+        page.open();
+        var place = 0;
+        for (field in data.fields)
+        {
+            var string mark = "";
+            if (isPoint && field.name == "screen")
+            {
+                mark = string(either(" [[position]]", "@builtin(position) "));
+            }
+            else if (isPoint)
+            {
+                mark = if (isMetal) " [[user(place{place})]]" else "@location({place}) ";
+                place += 1;
+            }
+            if (isMetal)
+            {
+                page.line("{typeOf(field.form)} {field.name}_{mark};");
+            }
+            else
+            {
+                page.line("{mark}{field.name}_: {typeOf(field.form)},");
+            }
+        }
+        page.close(either(";", ""));
+    }
+
+    void blockType(var Page page, usize index, program.Block block)
+    {
+        page.line("struct Block{index}");
+        page.open();
+        var usize end = 0;
+        for (i, field in block.fields)
+        {
+            val offset = block.offsets[i];
+            if (isMetal && offset > end)
+            {
+                page.line("char space{i}[{offset - end}];");
+            }
+            // In Metal, a float3 takes as much as a float4 unless it is packed.
+            val name = if (isMetal && field.form == .Vector3) string("packed_float3") else typeOf(field.form);
+            if (isMetal)
+            {
+                page.line("{name} {field.name}_;");
+            }
+            else
+            {
+                page.line("{field.name}_: {name},");
+            }
+            end = offset + program.sizeOfType(field.form);
+        }
+        if (isMetal && block.size > end)
+        {
+            page.line("char space[{block.size - end}];");
+        }
+        page.close(either(";", ""));
+    }
+
+    void function(var Page page, program.Function function)
+    {
+        var string parameters = string(either("Engine engine", ""));
+        for (i in 0..function.parameterCount)
+        {
+            if (!parameters.isEmpty)
+            {
+                parameters.append(", ");
+            }
+            val form = typeOf(function.locals[i].form);
+            parameters.append(if (isMetal) "{form} {nameOf(i)}" else "{nameOf(i)}: {form}");
+        }
+        val result = typeOf(function.result);
+        if (isMetal)
+        {
+            page.line("{result} {function.name}_({parameters})");
+        }
+        else
+        {
+            page.line("fn {function.name}_({parameters}) -> {result}");
+        }
+        page.open();
+        steps(var page, function.body);
+        page.close();
+    }
+
+    /// The functions that the graphics card calls.
+    void stages(var Page page)
+    {
+        val point = typeOf(shader.functions[shader.corner].result);
+        if (!isMetal)
+        {
+            page.line("@vertex fn corner(@builtin(vertex_index) index: u32) -> {point} {{ return corner_(i32(index)); }}");
+            page.line("@fragment fn pixel(point: {point}) -> @location(0) vec4f {{ return pixel_(point); }}");
+            return;
+        }
+        var string wanted = "";
+        var string given = "";
+        for (i, _ in shader.blocks)
+        {
+            wanted.append(", constant Block{i}* block{i} [[buffer({i})]]");
+            given.append("block{i}, ");
+        }
+        wanted.append(", sampler smooth [[sampler(0)]]");
+        given.append("smooth");
+        for (i, _ in shader.textures)
+        {
+            wanted.append(", texture2d<float> texture{i} [[texture({i})]]");
+            given.append(", texture{i}");
+        }
+        page.line("vertex {point} corner(uint index [[vertex_id]]{wanted}) {{ return corner_(Engine {{ {given} }}, int(index)); }}");
+        page.line("fragment float4 pixel({point} point [[stage_in]]{wanted}) {{ return pixel_(Engine {{ {given} }}, point); }}");
+    }
+
+    // ------------------------------------------------------------- statements
+
+    /// With its number, so it cannot be a word of the language or hide another one.
+    string nameOf(usize local)
+    {
+        return "{shader.functions[current].locals[local].name}_{local}";
+    }
+
+    void block(var Page page, []program.Step body)
+    {
+        page.open();
+        steps(var page, body);
+        page.close();
+    }
+
+    void steps(var Page page, []program.Step body)
+    {
+        for (step in body)
+        {
+            one(var page, step);
+        }
+    }
+
+    void one(var Page page, program.Step step)
+    {
+        switch (step)
+        {
+            .Declare(local, value) =>
+            {
+                val made = &shader.functions[current].locals[local];
+                if (isMetal)
+                {
+                    page.line("{typeOf(made.form)} {nameOf(local)} = {textOf(value)};");
+                }
+                else
+                {
+                    page.line("{if (made.canChange) "var" else "let"} {nameOf(local)}: {typeOf(made.form)} = {textOf(value)};");
+                }
+            }
+            .Assign(place, value) => page.line("{textOf(place)} = {textOf(value)};"),
+            .If(condition, then, otherwise) =>
+            {
+                page.line("if ({textOf(condition)})");
+                block(var page, then);
+                if (!otherwise.isEmpty)
+                {
+                    page.line("else");
+                    block(var page, otherwise);
+                }
+            }
+            .For(local, first, end, body) =>
+            {
+                // The end is only worked out once.
+                val name = nameOf(local);
+                page.open();
+                page.line("{either("const int", "let")} end{local} = {textOf(end)};");
+                page.line("for ({either("int", "var")} {name} = {textOf(first)}; {name} < end{local}; {name}++)");
+                block(var page, body);
+                page.close();
+            }
+            .While(condition, body) =>
+            {
+                page.line("while ({textOf(condition)})");
+                block(var page, body);
+            }
+            .Return(value) => page.line("return {textOf(value)};"),
+            .Discard => page.line("{either("discard_fragment()", "discard")};"),
+            .Break => page.line("break;"),
+            .Continue => page.line("continue;"),
+        }
+    }
+
+    // ----------------------------------------------------------------- values
+
+    string listOf([]program.Value values)
+    {
+        var string result = "";
+        for (i, each in values)
+        {
+            result.append(if (i > 0) ", " else "");
+            result.append(textOf(each));
+        }
+        return result;
+    }
+
+    string textOf(program.Value value)
+    {
+        val parts = &value.parts;
+        return switch (value.what)
+        {
+            .Whole(number) => "{number}",
+            .Number(number) => "{number}f",
+            .Truth(isTrue) => "{isTrue}",
+            .Local(index) => nameOf(index),
+            .Uniform(which, field) => uniform(which, field),
+            .Field(index) => "{textOf(parts[0])}.{fieldOf(parts[0].form, index)}_",
+            .Letters(count, which) => "{textOf(parts[0])}.{lettersOf(count, which)}",
+            .Negative => "(-{textOf(parts[0])})",
+            .Not => "(!{textOf(parts[0])})",
+            .Both(operation) => bothOf(operation, value),
+            .Choice => if (isMetal) "({textOf(parts[0])} ? {textOf(parts[1])} : {textOf(parts[2])})"
+                else "select({textOf(parts[2])}, {textOf(parts[1])}, {textOf(parts[0])})",
+            .Call(called) => "{shader.functions[called].name}_({if (!isMetal) "" else if (parts.isEmpty) "engine" else "engine, "}{listOf(*parts)})",
+            .Builtin(builtin) => builtinOf(builtin, value),
+            .Make => if (isMetal && isData(value.form)) "{typeOf(value.form)} {{ {listOf(*parts)} }}" else "{typeOf(value.form)}({listOf(*parts)})",
+            .Convert => "{typeOf(value.form)}({textOf(parts[0])})",
+            .Sample(texture) => if (isMetal) "engine.texture{texture}.sample(engine.smooth, {textOf(parts[0])})"
+                else "textureSample(texture{texture}, smoothly, {textOf(parts[0])})",
+        };
+    }
+
+    string uniform(usize block, usize field)
+    {
+        val name = &shader.blocks[block].fields[field].name;
+        if (!isMetal)
+        {
+            return "block{block}.{*name}_";
+        }
+        val isPacked = shader.blocks[block].fields[field].form == .Vector3;
+        return if (isPacked) "float3(engine.block{block}->{*name}_)" else "engine.block{block}->{*name}_";
+    }
+
+    string bothOf(program.Operator operation, program.Value value)
+    {
+        val sign = switch (operation)
+        {
+            .Add => "+",
+            .Subtract => "-",
+            .Multiply => "*",
+            .Divide => "/",
+            .Rest => "%",
+            .Equal => "==",
+            .Unequal => "!=",
+            .Less => "<",
+            .LessOrEqual => "<=",
+            .More => ">",
+            .MoreOrEqual => ">=",
+            .And => "&&",
+            .Or => "||",
+        };
+        val first = textOf(value.parts[0]);
+        val second = textOf(value.parts[1]);
+        return if (isMetal && operation == .Rest && value.form != .Int) "fmod({first}, {second})" else "({first} {sign} {second})";
+    }
+
+    string builtinOf(program.Builtin builtin, program.Value value)
+    {
+        val name = switch (builtin)
+        {
+            .Sin => "sin",
+            .Cos => "cos",
+            .Floor => "floor",
+            .Fract => "fract",
+            .Abs => "abs",
+            .Sqrt => "sqrt",
+            .Exp => "exp",
+            .Pow => "pow",
+            .Min => "min",
+            .Max => "max",
+            .Clamp => "clamp",
+            .Mix => "mix",
+            .Smoothstep => "smoothstep",
+            .Dot => "dot",
+            .Length => "length",
+            .Normalize => "normalize",
+            .Cross => "cross",
+            .Reflect => "reflect",
+            .Hash => return "hashOf({either("int3", "vec3i")}({listOf(value.parts)}))",
+        };
+        return "{name}({listOf(value.parts)})";
+    }
+
+    str fieldOf(program.Form form, usize index)
+    {
+        return switch (form)
+        {
+            .Data(data) => shader.data[data].fields[index].name,
+            else => "",
+        };
+    }
+
+    bool isData(program.Form form)
+    {
+        return switch (form)
+        {
+            .Data(_) => true,
+            else => false,
+        };
+    }
+}
+
+string lettersOf(usize count, [4]uint8 which)
+{
+    var string result = "";
+    for (i in 0..count)
+    {
+        val first = cast<usize>(which[i]);
+        result.append("xyzw"[first..first + 1]);
+    }
+    return result;
+}

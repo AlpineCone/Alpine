@@ -1,0 +1,78 @@
+// Uses what the snow does not, so that every part of the compiler is tried out. It draws
+// patterns that differ if one graphics system understands something in another way.
+
+material Everything
+{
+    Color tint = Color(0.9, 0.5, 0.2, 1);
+    Vector3 shift = Vector3(0.1, -0.2, 0.3);
+    int count = 7;
+    float amount = 0.25;
+    Vector2 size = Vector2(3);
+    Vector4 four = Vector4(Vector2(0.1, 0.2), 0.3, 0.4);
+    Texture tracks;
+
+    int steps(float start)
+    {
+        var x = start;
+        var result = 0;
+        while (x < 100)
+        {
+            x = x * 1.7 + 1;
+            result += 1;
+            if (result == count)
+            {
+                break;
+            }
+        }
+        return result;
+    }
+
+    float stripes(Vector2 place)
+    {
+        var sum = 0.0;
+        for (i in -2..count)
+        {
+            if (i % 2 == 0)
+            {
+                continue;
+            }
+            for (k in 0..3)
+            {
+                sum += abs(sin(place.x * float(i) + float(k))) * 0.05;
+            }
+            if (sum > 0.9)
+            {
+                return 0.9;
+            }
+        }
+        return sum;
+    }
+
+    Surface surface(Point point)
+    {
+        val cell = floor(point.uv * 24);
+        if (int(cell.x) % 5 == 0 && int(cell.y) % 5 == 0)
+        {
+            discard;
+        }
+        var it = Surface { color = tint };
+        it.roughness = clamp(point.uv.x, 0.2, 0.9);
+        it.color.g = stripes(point.uv * 9);
+        it.color.b = float(steps(point.uv.y * 10)) / 10;
+        var place = point.world;
+        place.y -= 1;
+        place += shift * amount;
+        place *= Vector3(size, 1);
+        place /= 2;
+        val turned = cross(normalize(place), reflect(place, Vector3(0.6, 0.8, 0)));
+        val wave = Vector3(cos(place.x), sqrt(abs(place.y)), exp(-abs(place.z)));
+        val isOdd = !(int(cell.x + cell.y) % 2 == 0) || point.uv.x > 0.95;
+        val mixed = if (isOdd) wave else fract(turned + Vector3(0.37));
+        val rest = place.x % 0.7;
+        val row = max(int(cell.y), 3) - min(int(cell.x), 9) * -1;
+        it.color = mix(it.color, Color(mixed, 1), 0.4 + rest * 0.1) * (if (row >= 12 || row <= 4) 1 else 0.8);
+        it.color += Color(four.xyz, four.w) * tracks.at(point.uv).r * Color(1).rgba.a;
+        it.glow = if (isOdd != (row > 20)) 0.1 else -0.02;
+        return it;
+    }
+}
