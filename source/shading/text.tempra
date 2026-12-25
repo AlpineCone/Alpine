@@ -1,7 +1,7 @@
 // Writes a shader in the languages of WebGPU (WGSL) and of Metal. They differ in little, so one
 // writer does both.
 
-import program;
+import shading.program;
 
 public string webText(program.Program shader)
 {

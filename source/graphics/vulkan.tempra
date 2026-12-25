@@ -1,0 +1,1063 @@
+/// Draws with Vulkan 1.1, on Windows, Linux and Android.
+
+import graphics.backend;
+import maths;
+import shading.program;
+import shading.spirv;
+import std.system;
+unsafe import c "sdl.h" as sdl;
+unsafe import c "vulkan.h" as vk;
+
+/// How many pictures are on their way at once: the card draws one while the next one is prepared.
+usize framesAtOnce = 2;
+uint32 setsPerPool = 256;
+uint64 fewestBytes = 64 * 1024;
+
+void check(vk.VkResult result, str what)
+{
+    if (result != vk.VK_SUCCESS)
+    {
+        panic("{what} failed with {cast<int32>(result)}");
+    }
+}
+
+struct Buffer
+{
+    vk.VkBuffer handle = null;
+    vk.VkDeviceMemory memory = null;
+    ?raw *var uint8 bytes = null; ///< Where the program sees them.
+    uint64 size = 0;
+}
+
+struct Image
+{
+    vk.VkImage handle = null;
+    vk.VkImageView view = null;
+    vk.VkDeviceMemory memory = null;
+}
+
+struct Shader
+{
+    vk.VkPipeline pipeline;
+    vk.VkPipelineLayout layout;
+    vk.VkDescriptorSetLayout group;
+    List<uint64> blockSizes;
+    usize textures; ///< How many it has.
+}
+
+/// What one picture needs until the card has drawn it.
+struct Frame
+{
+    vk.VkCommandPool pool = null;
+    vk.VkCommandBuffer commands = null;
+    vk.VkFence isDrawn = null;
+    vk.VkSemaphore hasImage = null;
+    List<vk.VkDescriptorPool> groupPools = [];
+    usize groupPool = 0;
+    Buffer numbers = Buffer {}; ///< What the program sends to the shaders.
+}
+
+/// The images that the window shows in turns.
+struct Chain
+{
+    vk.VkSwapchainKHR handle = null;
+    uint32 width = 0;
+    uint32 height = 0;
+    List<vk.VkImage> images = [];
+    List<vk.VkImageView> views = [];
+    List<vk.VkFramebuffer> targets = [];
+    List<vk.VkSemaphore> isFinished = [];
+    Image depth = Image {};
+}
+
+public struct Vulkan : backend.Backend
+{
+    ?raw *var sdl.SDL_Window window;
+    vk.VkInstance instance = null;
+    vk.VkSurfaceKHR surface = null;
+    vk.VkPhysicalDevice card = null;
+    vk.VkDevice device = null;
+    vk.VkQueue queue = null;
+    uint32 family = 0;
+    vk.VkFormat colorFormat = vk.VK_FORMAT_UNDEFINED;
+    vk.VkColorSpaceKHR colorSpace = vk.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    vk.VkFormat depthFormat = vk.VK_FORMAT_D32_SFLOAT;
+    vk.VkRenderPass pass = null;
+    vk.VkSampler sampler = null;
+    Chain chain = Chain {};
+    bool isOutdated = false; ///< The window needs new images.
+    List<Frame> frames = [];
+    usize frame = 0;
+    uint32 image = 0;
+    List<Shader> shaders = [];
+    List<Image> textures = [];
+
+    public this(?raw *var sdl.SDL_Window window_)
+    {
+        window = window_;
+        start();
+        findCard();
+        openCard();
+        makePass();
+        makeSampler();
+        for (_ in 0..framesAtOnce)
+        {
+            frames.add(makeFrame());
+        }
+    }
+
+    ~this()
+    {
+        _ = vk.vkDeviceWaitIdle(device);
+        endChain();
+        for (each in frames)
+        {
+            for (pool in each.groupPools)
+            {
+                vk.vkDestroyDescriptorPool(device, pool, null);
+            }
+            endBuffer(each.numbers);
+            vk.vkDestroySemaphore(device, each.hasImage, null);
+            vk.vkDestroyFence(device, each.isDrawn, null);
+            vk.vkDestroyCommandPool(device, each.pool, null);
+        }
+        for (each in shaders)
+        {
+            vk.vkDestroyPipeline(device, each.pipeline, null);
+            vk.vkDestroyPipelineLayout(device, each.layout, null);
+            vk.vkDestroyDescriptorSetLayout(device, each.group, null);
+        }
+        for (each in textures)
+        {
+            endImage(each);
+        }
+        vk.vkDestroySampler(device, sampler, null);
+        vk.vkDestroyRenderPass(device, pass, null);
+        vk.vkDestroyDevice(device, null);
+        vk.vkDestroySurfaceKHR(instance, surface, null);
+        vk.vkDestroyInstance(instance, null);
+    }
+
+    // ------------------------------------------------------------- beginning
+
+    void start() var
+    {
+        val find = sdl.SDL_Vulkan_GetVkGetInstanceProcAddr();
+        if (find == null)
+        {
+            panic("this computer has no Vulkan: {textOf(sdl.SDL_GetError())}");
+        }
+        vk.alpineFindVulkan(unsafe bitCast<vk.PFN_vkGetInstanceProcAddr>(find));
+        var uint32 count = 0;
+        val names = sdl.SDL_Vulkan_GetInstanceExtensions(&var count);
+        val application = vk.VkApplicationInfo { sType = vk.VK_STRUCTURE_TYPE_APPLICATION_INFO, apiVersion = vk.VK_API_VERSION_1_1 };
+        val request = vk.VkInstanceCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            pApplicationInfo = &application,
+            enabledExtensionCount = count,
+            ppEnabledExtensionNames = names,
+        };
+        check(vk.vkCreateInstance(&request, null, &var instance), "starting Vulkan");
+        vk.alpineUseInstance(instance);
+        var sdl.VkSurfaceKHR made = null;
+        if (!sdl.SDL_Vulkan_CreateSurface(window, unsafe bitCast<sdl.VkInstance>(instance), null, &var made))
+        {
+            panic("the window cannot be drawn on: {textOf(sdl.SDL_GetError())}");
+        }
+        surface = unsafe bitCast<vk.VkSurfaceKHR>(made);
+    }
+
+    /// Takes a real graphics card if there is one, and prefers it to one inside of the processor.
+    void findCard() var
+    {
+        var uint32 count = 0;
+        check(vk.vkEnumeratePhysicalDevices(instance, &var count, null), "looking for graphics cards");
+        if (count == 0)
+        {
+            panic("there is no graphics card with Vulkan");
+        }
+        var List<vk.VkPhysicalDevice> cards = [];
+        for (_ in 0..count)
+        {
+            cards.add(null);
+        }
+        _ = vk.vkEnumeratePhysicalDevices(instance, &var count, &var cards[0]);
+        var best = -1;
+        for (each in cards)
+        {
+            var vk.VkPhysicalDeviceProperties about = vk.VkPhysicalDeviceProperties {};
+            vk.vkGetPhysicalDeviceProperties(each, &var about);
+            val rank = switch (about.deviceType)
+            {
+                vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 3,
+                vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 2,
+                vk.VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 1,
+                else => 0,
+            };
+            val queue_ = queueOf(each);
+            if (queue_ != null && rank > best && about.apiVersion >= vk.VK_API_VERSION_1_1)
+            {
+                best = rank;
+                card = each;
+                family = queue_;
+            }
+        }
+        if (best < 0)
+        {
+            panic("no graphics card has Vulkan 1.1 and can show pictures in a window");
+        }
+    }
+
+    /// A queue that draws and shows.
+    ?uint32 queueOf(vk.VkPhysicalDevice device_)
+    {
+        var uint32 count = 0;
+        vk.vkGetPhysicalDeviceQueueFamilyProperties(device_, &var count, null);
+        var List<vk.VkQueueFamilyProperties> families = [];
+        for (_ in 0..count)
+        {
+            families.add(vk.VkQueueFamilyProperties {});
+        }
+        vk.vkGetPhysicalDeviceQueueFamilyProperties(device_, &var count, &var families[0]);
+        for (i, each in families)
+        {
+            var uint32 canShow = 0;
+            _ = vk.vkGetPhysicalDeviceSurfaceSupportKHR(device_, cast<uint32>(i), surface, &var canShow);
+            if (canShow == 1 && each.queueFlags & cast<uint32>(vk.VK_QUEUE_GRAPHICS_BIT) != 0)
+            {
+                return cast<uint32>(i);
+            }
+        }
+        return null;
+    }
+
+    void openCard() var
+    {
+        float32 priority = 1;
+        val request = vk.VkDeviceQueueCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueFamilyIndex = family,
+            queueCount = 1,
+            pQueuePriorities = &priority,
+        };
+        val extension = "VK_KHR_swapchain\0".pointer;
+        ?raw *char8 name = extension;
+        val wanted = vk.VkDeviceCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount = 1,
+            pQueueCreateInfos = &request,
+            enabledExtensionCount = 1,
+            ppEnabledExtensionNames = &name,
+        };
+        check(vk.vkCreateDevice(card, &wanted, null, &var device), "opening the graphics card");
+        vk.alpineUseDevice(device);
+        vk.vkGetDeviceQueue(device, family, 0, &var queue);
+
+        // The colors of the window. Two orders of red, green and blue are common.
+        var uint32 count = 0;
+        check(vk.vkGetPhysicalDeviceSurfaceFormatsKHR(card, surface, &var count, null), "asking for colors");
+        var List<vk.VkSurfaceFormatKHR> formats = [];
+        for (_ in 0..count)
+        {
+            formats.add(vk.VkSurfaceFormatKHR {});
+        }
+        _ = vk.vkGetPhysicalDeviceSurfaceFormatsKHR(card, surface, &var count, &var formats[0]);
+        val known = formats.findWhere((each) => each.format == vk.VK_FORMAT_B8G8R8A8_UNORM || each.format == vk.VK_FORMAT_R8G8B8A8_UNORM) ?? 0;
+        colorFormat = formats[known].format;
+        colorSpace = formats[known].colorSpace;
+
+        var vk.VkFormatProperties depth = vk.VkFormatProperties {};
+        vk.vkGetPhysicalDeviceFormatProperties(card, vk.VK_FORMAT_D32_SFLOAT, &var depth);
+        if (depth.optimalTilingFeatures & cast<uint32>(vk.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0)
+        {
+            depthFormat = vk.VK_FORMAT_X8_D24_UNORM_PACK32;
+        }
+    }
+
+    /// Clears the picture, draws, and makes it ready to be shown.
+    void makePass() var
+    {
+        val attachments = [
+            vk.VkAttachmentDescription
+            {
+                format = colorFormat,
+                samples = vk.VK_SAMPLE_COUNT_1_BIT,
+                loadOp = vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
+                storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
+                stencilLoadOp = vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                stencilStoreOp = vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                finalLayout = vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            },
+            vk.VkAttachmentDescription
+            {
+                format = depthFormat,
+                samples = vk.VK_SAMPLE_COUNT_1_BIT,
+                loadOp = vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
+                storeOp = vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                stencilLoadOp = vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                stencilStoreOp = vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                finalLayout = vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            },
+        ];
+        val color = vk.VkAttachmentReference { attachment = 0, layout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        val depth = vk.VkAttachmentReference { attachment = 1, layout = vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        val part = vk.VkSubpassDescription { colorAttachmentCount = 1, pColorAttachments = &color, pDepthStencilAttachment = &depth };
+        // Waits for the image of the window, and for the depth of the picture before.
+        val stages = cast<uint32>(vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) | cast<uint32>(vk.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT) |
+            cast<uint32>(vk.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
+        val before = vk.VkSubpassDependency
+        {
+            srcSubpass = vk.VK_SUBPASS_EXTERNAL,
+            srcStageMask = stages,
+            dstStageMask = stages,
+            srcAccessMask = cast<uint32>(vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
+            dstAccessMask = cast<uint32>(vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) | cast<uint32>(vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) |
+                cast<uint32>(vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT),
+        };
+        val request = vk.VkRenderPassCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            attachmentCount = 2,
+            pAttachments = &attachments[0],
+            subpassCount = 1,
+            pSubpasses = &part,
+            dependencyCount = 1,
+            pDependencies = &before,
+        };
+        check(vk.vkCreateRenderPass(device, &request, null, &var pass), "making a pass");
+    }
+
+    void makeSampler() var
+    {
+        val request = vk.VkSamplerCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            magFilter = vk.VK_FILTER_LINEAR,
+            minFilter = vk.VK_FILTER_LINEAR,
+        };
+        check(vk.vkCreateSampler(device, &request, null, &var sampler), "making a sampler");
+    }
+
+    Frame makeFrame()
+    {
+        var made = Frame {};
+        val poolRequest = vk.VkCommandPoolCreateInfo { sType = vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, queueFamilyIndex = family };
+        check(vk.vkCreateCommandPool(device, &poolRequest, null, &var made.pool), "making a pool");
+        made.commands = commandsFrom(made.pool);
+        val fenceRequest = vk.VkFenceCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            flags = cast<uint32>(vk.VK_FENCE_CREATE_SIGNALED_BIT),
+        };
+        check(vk.vkCreateFence(device, &fenceRequest, null, &var made.isDrawn), "making a fence");
+        made.hasImage = makeSemaphore();
+        return made;
+    }
+
+    vk.VkCommandBuffer commandsFrom(vk.VkCommandPool pool)
+    {
+        val request = vk.VkCommandBufferAllocateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            commandPool = pool,
+            commandBufferCount = 1,
+        };
+        var vk.VkCommandBuffer commands = null;
+        check(vk.vkAllocateCommandBuffers(device, &request, &var commands), "making commands");
+        return commands;
+    }
+
+    vk.VkSemaphore makeSemaphore()
+    {
+        val request = vk.VkSemaphoreCreateInfo { sType = vk.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        var vk.VkSemaphore semaphore = null;
+        check(vk.vkCreateSemaphore(device, &request, null, &var semaphore), "making a semaphore");
+        return semaphore;
+    }
+
+    // ---------------------------------------------------- memory for buffers and images
+
+    vk.VkDeviceMemory memoryFor(vk.VkMemoryRequirements needs, uint32 wanted)
+    {
+        var vk.VkPhysicalDeviceMemoryProperties found = vk.VkPhysicalDeviceMemoryProperties {};
+        vk.vkGetPhysicalDeviceMemoryProperties(card, &var found);
+        for (i in 0..found.memoryTypeCount)
+        {
+            if (needs.memoryTypeBits >> i & 1 == 1 && found.memoryTypes[i].propertyFlags & wanted == wanted)
+            {
+                val request = vk.VkMemoryAllocateInfo
+                {
+                    sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    allocationSize = needs.size,
+                    memoryTypeIndex = i,
+                };
+                var vk.VkDeviceMemory memory = null;
+                check(vk.vkAllocateMemory(device, &request, null, &var memory), "getting memory");
+                return memory;
+            }
+        }
+        panic("the graphics card has no memory that fits");
+    }
+
+    /// Memory that the program writes and the card reads.
+    Buffer makeBuffer(uint64 size, vk.VkBufferUsageFlagBits usage)
+    {
+        var made = Buffer { size = size };
+        val request = vk.VkBufferCreateInfo { sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, size = size, usage = cast<uint32>(usage) };
+        check(vk.vkCreateBuffer(device, &request, null, &var made.handle), "making a buffer");
+        var vk.VkMemoryRequirements needs = vk.VkMemoryRequirements {};
+        vk.vkGetBufferMemoryRequirements(device, made.handle, &var needs);
+        made.memory = memoryFor(needs, cast<uint32>(vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) | cast<uint32>(vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        check(vk.vkBindBufferMemory(device, made.handle, made.memory, 0), "giving memory to a buffer");
+        var ?raw *var void place = null;
+        check(vk.vkMapMemory(device, made.memory, 0, vk.VK_WHOLE_SIZE, 0, &var place), "reaching memory");
+        made.bytes = unsafe bitCast<?raw *var uint8>(place);
+        return made;
+    }
+
+    void endBuffer(Buffer buffer)
+    {
+        vk.vkDestroyBuffer(device, buffer.handle, null);
+        vk.vkFreeMemory(device, buffer.memory, null);
+    }
+
+    Image makeImage(uint32 width, uint32 height, vk.VkFormat format, uint32 usage, vk.VkImageAspectFlagBits aspect)
+    {
+        var made = Image {};
+        val request = vk.VkImageCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            imageType = vk.VK_IMAGE_TYPE_2D,
+            format = format,
+            extent = vk.VkExtent3D { width = width, height = height, depth = 1 },
+            mipLevels = 1,
+            arrayLayers = 1,
+            samples = vk.VK_SAMPLE_COUNT_1_BIT,
+            usage = usage,
+        };
+        check(vk.vkCreateImage(device, &request, null, &var made.handle), "making an image");
+        var vk.VkMemoryRequirements needs = vk.VkMemoryRequirements {};
+        vk.vkGetImageMemoryRequirements(device, made.handle, &var needs);
+        made.memory = memoryFor(needs, cast<uint32>(vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+        check(vk.vkBindImageMemory(device, made.handle, made.memory, 0), "giving memory to an image");
+        made.view = viewOf(made.handle, format, aspect);
+        return made;
+    }
+
+    vk.VkImageView viewOf(vk.VkImage image_, vk.VkFormat format, vk.VkImageAspectFlagBits aspect)
+    {
+        val request = vk.VkImageViewCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            image = image_,
+            viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
+            format = format,
+            subresourceRange = vk.VkImageSubresourceRange { aspectMask = cast<uint32>(aspect), levelCount = 1, layerCount = 1 },
+        };
+        var vk.VkImageView view = null;
+        check(vk.vkCreateImageView(device, &request, null, &var view), "making a view");
+        return view;
+    }
+
+    void endImage(Image image_)
+    {
+        vk.vkDestroyImageView(device, image_.view, null);
+        vk.vkDestroyImage(device, image_.handle, null);
+        vk.vkFreeMemory(device, image_.memory, null);
+    }
+
+    // ------------------------------------------------------- the images of the window
+
+    /// Makes new images if the window has another size. False if it has none.
+    bool renewChain() var
+    {
+        var vk.VkSurfaceCapabilitiesKHR can = vk.VkSurfaceCapabilitiesKHR {};
+        if (vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(card, surface, &var can) != vk.VK_SUCCESS)
+        {
+            return false;
+        }
+        var width = can.currentExtent.width;
+        var height = can.currentExtent.height;
+        if (width == uint32Max)
+        {
+            // On Wayland, the window has the size of its pictures.
+            var int32 w = 0;
+            var int32 h = 0;
+            _ = sdl.SDL_GetWindowSizeInPixels(window, &var w, &var h);
+            width = clamp(cast<uint32>(w), can.minImageExtent.width, can.maxImageExtent.width);
+            height = clamp(cast<uint32>(h), can.minImageExtent.height, can.maxImageExtent.height);
+        }
+        if (width == 0 || height == 0)
+        {
+            return false;
+        }
+        isOutdated = false;
+        _ = vk.vkDeviceWaitIdle(device);
+        val old = exchange(var chain, Chain {});
+        val most = if (can.maxImageCount == 0) uint32Max else can.maxImageCount;
+        val request = vk.VkSwapchainCreateInfoKHR
+        {
+            sType = vk.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+            surface = surface,
+            minImageCount = min(can.minImageCount + 1, most),
+            imageFormat = colorFormat,
+            imageColorSpace = colorSpace,
+            imageExtent = vk.VkExtent2D { width = width, height = height },
+            imageArrayLayers = 1,
+            imageUsage = cast<uint32>(vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | can.supportedUsageFlags & cast<uint32>(vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+            preTransform = can.currentTransform,
+            compositeAlpha = alphaFrom(can.supportedCompositeAlpha),
+            presentMode = vk.VK_PRESENT_MODE_FIFO_KHR,
+            clipped = 1,
+            oldSwapchain = old.handle,
+        };
+        chain.width = width;
+        chain.height = height;
+        check(vk.vkCreateSwapchainKHR(device, &request, null, &var chain.handle), "making images for the window");
+        endOldChain(old);
+        var uint32 count = 0;
+        check(vk.vkGetSwapchainImagesKHR(device, chain.handle, &var count, null), "getting the images of the window");
+        for (_ in 0..count)
+        {
+            chain.images.add(null);
+        }
+        check(vk.vkGetSwapchainImagesKHR(device, chain.handle, &var count, &var chain.images[0]), "getting the images of the window");
+        chain.depth = makeImage(width, height, depthFormat, cast<uint32>(vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT), vk.VK_IMAGE_ASPECT_DEPTH_BIT);
+        for (each in chain.images)
+        {
+            val view = viewOf(each, colorFormat, vk.VK_IMAGE_ASPECT_COLOR_BIT);
+            val views = [view, chain.depth.view];
+            val wanted = vk.VkFramebufferCreateInfo
+            {
+                sType = vk.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                renderPass = pass,
+                attachmentCount = 2,
+                pAttachments = &views[0],
+                width = width,
+                height = height,
+                layers = 1,
+            };
+            var vk.VkFramebuffer target_ = null;
+            check(vk.vkCreateFramebuffer(device, &wanted, null, &var target_), "making a target");
+            chain.views.add(view);
+            chain.targets.add(target_);
+            chain.isFinished.add(makeSemaphore());
+        }
+        return true;
+    }
+
+    void endChain() var
+    {
+        endOldChain(chain);
+    }
+
+    void endOldChain(Chain old)
+    {
+        for (each in old.targets)
+        {
+            vk.vkDestroyFramebuffer(device, each, null);
+        }
+        for (each in old.views)
+        {
+            vk.vkDestroyImageView(device, each, null);
+        }
+        for (each in old.isFinished)
+        {
+            vk.vkDestroySemaphore(device, each, null);
+        }
+        endImage(old.depth);
+        vk.vkDestroySwapchainKHR(device, old.handle, null);
+    }
+
+    // --------------------------------------------------------------- drawing
+
+    public bool isReady()
+    {
+        return true;
+    }
+
+    public uint32 addShader(program.Program shader) var
+    {
+        val code = spirv.vulkanCode(shader);
+        val moduleRequest = vk.VkShaderModuleCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            codeSize = code.length * 4,
+            pCode = &code[0],
+        };
+        var vk.VkShaderModule module_ = null;
+        check(vk.vkCreateShaderModule(device, &moduleRequest, null, &var module_), "loading a shader");
+        // First the blocks, then the sampler, and then the textures.
+        var List<vk.VkDescriptorSetLayoutBinding> bindings = [];
+        var List<uint64> sizes = [];
+        for (i in 0..shader.blocks.length + 1 + shader.textures.length)
+        {
+            val isBlock = i < shader.blocks.length;
+            bindings.add(vk.VkDescriptorSetLayoutBinding
+            {
+                binding = cast<uint32>(i),
+                descriptorType = kindOf(i, shader.blocks.length),
+                descriptorCount = 1,
+                stageFlags = cast<uint32>(vk.VK_SHADER_STAGE_VERTEX_BIT) | cast<uint32>(vk.VK_SHADER_STAGE_FRAGMENT_BIT),
+            });
+            if (isBlock)
+            {
+                sizes.add(shader.blocks[i].size);
+            }
+        }
+        val groupRequest = vk.VkDescriptorSetLayoutCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            bindingCount = cast<uint32>(bindings.length),
+            pBindings = &bindings[0],
+        };
+        var vk.VkDescriptorSetLayout group = null;
+        check(vk.vkCreateDescriptorSetLayout(device, &groupRequest, null, &var group), "making a layout");
+        val layoutRequest = vk.VkPipelineLayoutCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            setLayoutCount = 1,
+            pSetLayouts = &group,
+        };
+        var vk.VkPipelineLayout layout = null;
+        check(vk.vkCreatePipelineLayout(device, &layoutRequest, null, &var layout), "making a layout");
+        shaders.add(Shader
+        {
+            pipeline = makePipeline(module_, layout),
+            layout = layout,
+            group = group,
+            blockSizes = sizes,
+            textures = shader.textures.length,
+        });
+        vk.vkDestroyShaderModule(device, module_, null);
+        return cast<uint32>(shaders.length - 1);
+    }
+
+    vk.VkPipeline makePipeline(vk.VkShaderModule module_, vk.VkPipelineLayout layout)
+    {
+        val stages = [
+            vk.VkPipelineShaderStageCreateInfo
+            {
+                sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage = vk.VK_SHADER_STAGE_VERTEX_BIT,
+                module = module_,
+                pName = "corner\0".pointer,
+            },
+            vk.VkPipelineShaderStageCreateInfo
+            {
+                sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                module = module_,
+                pName = "pixel\0".pointer,
+            },
+        ];
+        val inputs = vk.VkPipelineVertexInputStateCreateInfo { sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+        val assembly = vk.VkPipelineInputAssemblyStateCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            topology = vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        };
+        val viewports = vk.VkPipelineViewportStateCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            viewportCount = 1,
+            scissorCount = 1,
+        };
+        val raster = vk.VkPipelineRasterizationStateCreateInfo { sType = vk.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, lineWidth = 1 };
+        val samples = vk.VkPipelineMultisampleStateCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            rasterizationSamples = vk.VK_SAMPLE_COUNT_1_BIT,
+        };
+        val depth = vk.VkPipelineDepthStencilStateCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            depthTestEnable = 1,
+            depthWriteEnable = 1,
+            depthCompareOp = vk.VK_COMPARE_OP_LESS,
+        };
+        val writing = vk.VkPipelineColorBlendAttachmentState { colorWriteMask = 15 };
+        val blending = vk.VkPipelineColorBlendStateCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            attachmentCount = 1,
+            pAttachments = &writing,
+        };
+        val dynamic = [vk.VK_DYNAMIC_STATE_VIEWPORT, vk.VK_DYNAMIC_STATE_SCISSOR];
+        val changing = vk.VkPipelineDynamicStateCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            dynamicStateCount = 2,
+            pDynamicStates = &dynamic[0],
+        };
+        val request = vk.VkGraphicsPipelineCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            stageCount = 2,
+            pStages = &stages[0],
+            pVertexInputState = &inputs,
+            pInputAssemblyState = &assembly,
+            pViewportState = &viewports,
+            pRasterizationState = &raster,
+            pMultisampleState = &samples,
+            pDepthStencilState = &depth,
+            pColorBlendState = &blending,
+            pDynamicState = &changing,
+            layout = layout,
+            renderPass = pass,
+        };
+        var vk.VkPipeline pipeline = null;
+        check(vk.vkCreateGraphicsPipelines(device, null, 1, &request, null, &var pipeline), "making a pipeline");
+        return pipeline;
+    }
+
+    public uint32 addTexture(uint32 width, uint32 height, []uint8 points) var
+    {
+        if (points.length != cast<usize>(width) * height * 4 || points.isEmpty)
+        {
+            panic("a picture of {width} by {height} points needs 4 bytes for each");
+        }
+        val source = makeBuffer(points.length, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        unsafe copyMemory(source.bytes ?? panic("no memory"), points.pointer, points.length);
+        val made = makeImage(width, height, vk.VK_FORMAT_R8G8B8A8_UNORM,
+            cast<uint32>(vk.VK_IMAGE_USAGE_SAMPLED_BIT) | cast<uint32>(vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT), vk.VK_IMAGE_ASPECT_COLOR_BIT);
+        val commands = beginOnce();
+        turn(commands, made.handle, vk.VK_IMAGE_LAYOUT_UNDEFINED, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        val copy = vk.VkBufferImageCopy
+        {
+            imageSubresource = vk.VkImageSubresourceLayers { aspectMask = cast<uint32>(vk.VK_IMAGE_ASPECT_COLOR_BIT), layerCount = 1 },
+            imageExtent = vk.VkExtent3D { width = width, height = height, depth = 1 },
+        };
+        vk.vkCmdCopyBufferToImage(commands, source.handle, made.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        turn(commands, made.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        endOnce(commands);
+        endBuffer(source);
+        textures.add(made);
+        return cast<uint32>(textures.length - 1);
+    }
+
+    /// Commands that run at once, while the program waits.
+    vk.VkCommandBuffer beginOnce()
+    {
+        val commands = commandsFrom(frames[frame].pool);
+        val request = vk.VkCommandBufferBeginInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            flags = cast<uint32>(vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        };
+        check(vk.vkBeginCommandBuffer(commands, &request), "beginning");
+        return commands;
+    }
+
+    void endOnce(vk.VkCommandBuffer commands)
+    {
+        check(vk.vkEndCommandBuffer(commands), "ending");
+        val submit = vk.VkSubmitInfo { sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = &commands };
+        check(vk.vkQueueSubmit(queue, 1, &submit, null), "sending commands");
+        check(vk.vkQueueWaitIdle(queue), "waiting");
+        vk.vkFreeCommandBuffers(device, frames[frame].pool, 1, &commands);
+    }
+
+    /// Tells the card that an image is used for something else from now on.
+    void turn(vk.VkCommandBuffer commands, vk.VkImage image_, vk.VkImageLayout before, vk.VkImageLayout after)
+    {
+        val everything = cast<uint32>(vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        val readAndWrite = cast<uint32>(vk.VK_ACCESS_MEMORY_READ_BIT) | cast<uint32>(vk.VK_ACCESS_MEMORY_WRITE_BIT);
+        val barrier = vk.VkImageMemoryBarrier
+        {
+            sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            srcAccessMask = readAndWrite,
+            dstAccessMask = readAndWrite,
+            oldLayout = before,
+            newLayout = after,
+            srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            image = image_,
+            subresourceRange = vk.VkImageSubresourceRange { aspectMask = cast<uint32>(vk.VK_IMAGE_ASPECT_COLOR_BIT), levelCount = 1, layerCount = 1 },
+        };
+        vk.vkCmdPipelineBarrier(commands, everything, everything, 0, 0, null, 0, null, 1, &barrier);
+    }
+
+    public bool show(*backend.Picture picture, ?*var backend.Photo photo) var
+    {
+        check(vk.vkWaitForFences(device, 1, &frames[frame].isDrawn, 1, uint64Max), "waiting for a picture");
+        val hasNewSize = picture.width != chain.width || picture.height != chain.height;
+        if ((chain.handle == null || hasNewSize || isOutdated) && !renewChain())
+        {
+            return false;
+        }
+        val result = vk.vkAcquireNextImageKHR(device, chain.handle, uint64Max, frames[frame].hasImage, null, &var image);
+        if (result == vk.VK_ERROR_OUT_OF_DATE_KHR)
+        {
+            isOutdated = true;
+            return false;
+        }
+        if (result != vk.VK_SUBOPTIMAL_KHR)
+        {
+            check(result, "getting an image");
+        }
+        send(picture.numbers);
+        val commands = beginPicture(picture.sky);
+        drawAll(commands, picture);
+        vk.vkCmdEndRenderPass(commands);
+        val copy = if (photo == null) Buffer {} else copyPicture(commands);
+        check(vk.vkEndCommandBuffer(commands), "ending");
+        finish(commands);
+        if (photo != null)
+        {
+            develop(copy, photo);
+        }
+        frame = (frame + 1) % framesAtOnce;
+        return true;
+    }
+
+    /// Copies the numbers for the shaders to where the card reads them.
+    void send([]uint8 numbers) var
+    {
+        if (frames[frame].numbers.size < numbers.length || frames[frame].numbers.handle == null)
+        {
+            endBuffer(frames[frame].numbers);
+            frames[frame].numbers = makeBuffer(max(fewestBytes, cast<uint64>(numbers.length) * 2), vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        }
+        if (!numbers.isEmpty)
+        {
+            unsafe copyMemory(frames[frame].numbers.bytes ?? panic("no memory"), numbers.pointer, numbers.length);
+        }
+    }
+
+    vk.VkCommandBuffer beginPicture(maths.Color sky) var
+    {
+        check(vk.vkResetFences(device, 1, &frames[frame].isDrawn), "resetting a fence");
+        check(vk.vkResetCommandPool(device, frames[frame].pool, 0), "resetting commands");
+        for (pool in frames[frame].groupPools)
+        {
+            check(vk.vkResetDescriptorPool(device, pool, 0), "resetting a pool");
+        }
+        frames[frame].groupPool = 0;
+        val commands = frames[frame].commands;
+        val request = vk.VkCommandBufferBeginInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            flags = cast<uint32>(vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        };
+        check(vk.vkBeginCommandBuffer(commands, &request), "beginning");
+        val clear = [
+            vk.VkClearValue { color = vk.VkClearColorValue { float32 = [sky.r, sky.g, sky.b, sky.a] } },
+            vk.VkClearValue { depthStencil = vk.VkClearDepthStencilValue { depth = 1 } },
+        ];
+        val area = vk.VkRect2D { extent = vk.VkExtent2D { width = chain.width, height = chain.height } };
+        val start_ = vk.VkRenderPassBeginInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            renderPass = pass,
+            framebuffer = chain.targets[image],
+            renderArea = area,
+            clearValueCount = 2,
+            pClearValues = &clear[0],
+        };
+        vk.vkCmdBeginRenderPass(commands, &start_, vk.VK_SUBPASS_CONTENTS_INLINE);
+        // Upside down, because y goes down in Vulkan and up in the shaders.
+        val height = cast<float32>(chain.height);
+        val viewport = vk.VkViewport { y = height, width = cast<float32>(chain.width), height = -height, maxDepth = 1 };
+        vk.vkCmdSetViewport(commands, 0, 1, &viewport);
+        vk.vkCmdSetScissor(commands, 0, 1, &area);
+        return commands;
+    }
+
+    void drawAll(vk.VkCommandBuffer commands, *backend.Picture picture) var
+    {
+        var ?backend.Draw before = null;
+        var vk.VkDescriptorSet group = null;
+        for (draw in picture.draws)
+        {
+            val shader = &shaders[draw.shader];
+            val count = shader.blockSizes.length;
+            val isOther = before == null || before.shader != draw.shader;
+            if (isOther)
+            {
+                vk.vkCmdBindPipeline(commands, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, shader.pipeline);
+            }
+            val used = picture.textures[draw.firstTexture..draw.firstTexture + shader.textures];
+            if (before == null || isOther || picture.textures[before.firstTexture..before.firstTexture + shader.textures] != used)
+            {
+                group = groupFor(draw.shader, used);
+            }
+            val layout = shaders[draw.shader].layout;
+            vk.vkCmdBindDescriptorSets(commands, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &group, cast<uint32>(count), &draw.places[0]);
+            vk.vkCmdDraw(commands, draw.corners, draw.copies, 0, 0);
+            before = draw;
+        }
+    }
+
+    /// Joins the numbers, the sampler and the textures for a shader. They stay until this frame is prepared again.
+    vk.VkDescriptorSet groupFor(uint32 number, []uint32 used) var
+    {
+        val group = emptyGroup(shaders[number].group);
+        val memory = frames[frame].numbers.handle;
+        val sizes = &shaders[number].blockSizes;
+        for (i in 0..sizes.length + 1 + used.length)
+        {
+            val block = vk.VkDescriptorBufferInfo { buffer = memory, range = if (i < sizes.length) sizes[i] else 0 };
+            val texture = vk.VkDescriptorImageInfo
+            {
+                sampler = sampler,
+                imageView = if (i > sizes.length) textures[used[i - sizes.length - 1]].view else null,
+                imageLayout = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            val write = vk.VkWriteDescriptorSet
+            {
+                sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                dstSet = group,
+                dstBinding = cast<uint32>(i),
+                descriptorCount = 1,
+                descriptorType = kindOf(i, sizes.length),
+                pBufferInfo = &block,
+                pImageInfo = &texture,
+            };
+            vk.vkUpdateDescriptorSets(device, 1, &write, 0, null);
+        }
+        return group;
+    }
+
+    vk.VkDescriptorSet emptyGroup(vk.VkDescriptorSetLayout layout) var
+    {
+        while (true)
+        {
+            if (frames[frame].groupPool == frames[frame].groupPools.length)
+            {
+                val made = makeGroupPool();
+                frames[frame].groupPools.add(made);
+            }
+            val request = vk.VkDescriptorSetAllocateInfo
+            {
+                sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                descriptorPool = frames[frame].groupPools[frames[frame].groupPool],
+                descriptorSetCount = 1,
+                pSetLayouts = &layout,
+            };
+            var vk.VkDescriptorSet group = null;
+            val result = vk.vkAllocateDescriptorSets(device, &request, &var group);
+            if (result == vk.VK_SUCCESS)
+            {
+                return group;
+            }
+            // This pool is full.
+            frames[frame].groupPool += 1;
+        }
+    }
+
+    vk.VkDescriptorPool makeGroupPool()
+    {
+        val amounts = [
+            vk.VkDescriptorPoolSize { type = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, descriptorCount = setsPerPool * 2 },
+            vk.VkDescriptorPoolSize { type = vk.VK_DESCRIPTOR_TYPE_SAMPLER, descriptorCount = setsPerPool },
+            vk.VkDescriptorPoolSize { type = vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorCount = setsPerPool * 4 },
+        ];
+        val request = vk.VkDescriptorPoolCreateInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            maxSets = setsPerPool,
+            poolSizeCount = cast<uint32>(amounts.length),
+            pPoolSizes = &amounts[0],
+        };
+        var vk.VkDescriptorPool pool = null;
+        check(vk.vkCreateDescriptorPool(device, &request, null, &var pool), "making a pool");
+        return pool;
+    }
+
+    /// Copies the picture into memory that the program sees.
+    Buffer copyPicture(vk.VkCommandBuffer commands)
+    {
+        val copy = makeBuffer(cast<uint64>(chain.width) * chain.height * 4, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        val picture = chain.images[image];
+        turn(commands, picture, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        val whole = vk.VkBufferImageCopy
+        {
+            imageSubresource = vk.VkImageSubresourceLayers { aspectMask = cast<uint32>(vk.VK_IMAGE_ASPECT_COLOR_BIT), layerCount = 1 },
+            imageExtent = vk.VkExtent3D { width = chain.width, height = chain.height, depth = 1 },
+        };
+        vk.vkCmdCopyImageToBuffer(commands, picture, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy.handle, 1, &whole);
+        turn(commands, picture, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        return copy;
+    }
+
+    void finish(vk.VkCommandBuffer commands) var
+    {
+        val stage = cast<uint32>(vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        val submit = vk.VkSubmitInfo
+        {
+            sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            waitSemaphoreCount = 1,
+            pWaitSemaphores = &frames[frame].hasImage,
+            pWaitDstStageMask = &stage,
+            commandBufferCount = 1,
+            pCommandBuffers = &commands,
+            signalSemaphoreCount = 1,
+            pSignalSemaphores = &chain.isFinished[image],
+        };
+        check(vk.vkQueueSubmit(queue, 1, &submit, frames[frame].isDrawn), "drawing");
+        val request = vk.VkPresentInfoKHR
+        {
+            sType = vk.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            waitSemaphoreCount = 1,
+            pWaitSemaphores = &chain.isFinished[image],
+            swapchainCount = 1,
+            pSwapchains = &chain.handle,
+            pImageIndices = &image,
+        };
+        val result = vk.vkQueuePresentKHR(queue, &request);
+        if (result == vk.VK_ERROR_OUT_OF_DATE_KHR)
+        {
+            isOutdated = true;
+        }
+        else if (result != vk.VK_SUBOPTIMAL_KHR)
+        {
+            check(result, "showing a picture");
+        }
+    }
+
+    void develop(Buffer copy, *var backend.Photo photo)
+    {
+        check(vk.vkDeviceWaitIdle(device), "waiting for the picture");
+        photo.width = chain.width;
+        photo.height = chain.height;
+        photo.points.clear();
+        val points = unsafe sliceFrom(copy.bytes ?? panic("no memory"), cast<usize>(copy.size));
+        val isBlueFirst = colorFormat == vk.VK_FORMAT_B8G8R8A8_UNORM;
+        for (i in 0..points.length)
+        {
+            val from = if (isBlueFirst && i % 4 == 0) i + 2 else if (isBlueFirst && i % 4 == 2) i - 2 else i;
+            photo.points.add(points[from]);
+        }
+        endBuffer(copy);
+    }
+}
+
+/// First come the blocks of a shader, then its sampler, and then its textures.
+vk.VkDescriptorType kindOf(usize binding, usize blocks)
+{
+    return if (binding < blocks) vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+        else if (binding == blocks) vk.VK_DESCRIPTOR_TYPE_SAMPLER
+        else vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+}
+
+uint32 uint32Max = 0xffff_ffff;
+uint64 uint64Max = 0xffff_ffff_ffff_ffff;
+
+/// One of the ways to mix the window with what is behind it, best not at all.
+vk.VkCompositeAlphaFlagBitsKHR alphaFrom(uint32 possible)
+{
+    if (possible & cast<uint32>(vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0)
+    {
+        return vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    }
+    return vk.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+}
+
+public string textOf(?raw *char8 text)
+{
+    return if (text == null) "nothing" else "{unsafe system.textFromC(text)}";
+}

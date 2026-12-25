@@ -1,0 +1,119 @@
+/// The keys and the pointer: what the player does.
+
+unsafe import c "graphics/sdl.h" as sdl;
+
+/// Places on the keyboard, named after what an American one has there. So `W`, `A`, `S` and `D`
+/// are next to each other everywhere.
+public enum Key
+{
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Number1, Number2, Number3, Number4, Number5, Number6, Number7, Number8, Number9, Number0,
+    Enter, Escape, Backspace, Tab, Space,
+    Right, Left, Down, Up,
+    LeftControl, LeftShift, LeftAlt, RightControl, RightShift, RightAlt,
+}
+
+/// SDL's number for a key, which is the one that keyboards send through USB.
+usize numberOf(Key key)
+{
+    val index = cast<usize>(key);
+    val arrows = cast<usize>(Key.Right);
+    val controls = cast<usize>(Key.LeftControl);
+    return if (index < arrows) index + 4 else if (index < controls) index - arrows + 79 else index - controls + 224;
+}
+
+/// The mouse, or the finger on a touch screen.
+public struct Pointer
+{
+    public float32 x = 0; ///< From 0 at the left to 1 at the right.
+    public float32 y = 0; ///< From 0 at the top to 1 at the bottom.
+    public bool isDown = false;
+}
+
+public struct Input
+{
+    [512]bool down = [false; 512];
+    [512]bool pressed = [false; 512];
+    public Pointer pointer = Pointer {};
+    /// How far the pointer went since the last step, in the same measure.
+    public float32 movedX = 0;
+    public float32 movedY = 0;
+
+    /// Whether the key is held.
+    public bool isDown(Key key)
+    {
+        return down[numberOf(key)];
+    }
+
+    /// Whether the key went down since the last step.
+    public bool wasPressed(Key key)
+    {
+        return pressed[numberOf(key)];
+    }
+
+    /// -1 for the first key, 1 for the second one, and 0 for none or both.
+    public float32 between(Key first, Key second)
+    {
+        val back = if (isDown(first)) 1 else 0;
+        val forth = if (isDown(second)) 1 else 0;
+        return cast<float32>(forth - back);
+    }
+
+    /// Takes in what SDL reports.
+    internal void hear(*sdl.SDL_Event event, float32 width, float32 height) var
+    {
+        unsafe
+        {
+            switch (cast<uint32>(event.type))
+            {
+                sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_KEY_UP =>
+                {
+                    val number = cast<usize>(event.key.scancode);
+                    if (number < down.length && !event.key.repeat)
+                    {
+                        down[number] = event.key.down;
+                        pressed[number] = pressed[number] || event.key.down;
+                    }
+                }
+                sdl.SDL_EVENT_MOUSE_MOTION =>
+                {
+                    pointer.x = event.motion.x / width;
+                    pointer.y = event.motion.y / height;
+                    movedX += event.motion.xrel / width;
+                    movedY += event.motion.yrel / height;
+                }
+                sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, sdl.SDL_EVENT_MOUSE_BUTTON_UP =>
+                {
+                    pointer.x = event.button.x / width;
+                    pointer.y = event.button.y / height;
+                    pointer.isDown = event.button.down;
+                }
+                // Another window gets the keys now, so nobody would tell that they went up.
+                sdl.SDL_EVENT_WINDOW_FOCUS_LOST =>
+                {
+                    down = [false; 512];
+                    pointer.isDown = false;
+                }
+                else => {}
+            }
+        }
+    }
+
+    /// What happened was seen by a step of the game.
+    internal void forget() var
+    {
+        pressed = [false; 512];
+        movedX = 0;
+        movedY = 0;
+    }
+}
+
+test "the numbers of keys"
+{
+    expect(numberOf(.A) == cast<usize>(sdl.SDL_SCANCODE_A));
+    expect(numberOf(.Number0) == cast<usize>(sdl.SDL_SCANCODE_0));
+    expect(numberOf(.Space) == cast<usize>(sdl.SDL_SCANCODE_SPACE));
+    expect(numberOf(.Up) == cast<usize>(sdl.SDL_SCANCODE_UP));
+    expect(numberOf(.LeftShift) == cast<usize>(sdl.SDL_SCANCODE_LSHIFT));
+    expect(numberOf(.RightAlt) == cast<usize>(sdl.SDL_SCANCODE_RALT));
+}

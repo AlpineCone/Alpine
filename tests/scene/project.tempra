@@ -1,0 +1,16 @@
+// One moving scene with sound: the test of everything that the engine can do so far.
+
+Project project = Project
+{
+    name = "scene",
+    outputs = [Output { name = "scene", hasConsole = false }],
+    packages = [
+        Package { name = "alpine", path = "../.." },
+        Package { name = "sdl", path = "../../libraries/sdl" },
+    ],
+    // The parts of SDL that games do without. Alpine draws by itself.
+    definitions = [
+        "SDL_NO_CAMERA", "SDL_NO_GPU", "SDL_NO_KMSDRM", "SDL_NO_OPENGL", "SDL_NO_OPENGLES", "SDL_NO_OPENVR", "SDL_NO_RENDER", "SDL_NO_STEAM",
+        "SDL_NO_TRAY",
+    ],
+};

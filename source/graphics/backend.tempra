@@ -1,0 +1,54 @@
+/// What every graphics system has to do for the engine. Nothing outside of this folder knows which
+/// one runs. A picture arrives as a whole, so that it can be made on any thread.
+
+import maths;
+import shading.program;
+
+/// Where a block of numbers has to begin. All graphics cards can do that.
+public usize blockStep = 256;
+public usize mostBlocks = 4;
+
+/// One call to draw. The systems outside of Tempra read this as nothing but whole numbers.
+public extern struct Draw
+{
+    public uint32 shader = 0;
+    public uint32 firstTexture = 0; ///< In the list of the picture. The shader says how many.
+    public uint32 corners = 0;
+    public uint32 copies = 1;
+    public [mostBlocks]uint32 places = [0; mostBlocks]; ///< Where its blocks begin in the numbers.
+}
+
+/// Everything to draw one picture.
+public struct Picture
+{
+    public uint32 width = 0;
+    public uint32 height = 0;
+    public maths.Color sky = maths.Color {};
+    public List<uint8> numbers = [];
+    public List<uint32> textures = [];
+    public List<Draw> draws = [];
+}
+
+/// 4 bytes for each point: red, green, blue and alpha.
+public struct Photo
+{
+    public uint32 width = 0;
+    public uint32 height = 0;
+    public List<uint8> points = [];
+}
+
+public interface Backend
+{
+    /// A browser asks for the graphics card and goes on meanwhile. Nothing else may be called before.
+    bool isReady();
+
+    /// Makes a shader ready to draw with, and returns its number.
+    uint32 addShader(program.Program shader) var;
+
+    /// A texture with 4 bytes for each point, from the top left.
+    uint32 addTexture(uint32 width, uint32 height, []uint8 points) var;
+
+    /// Draws a picture and shows it. False if that is not possible now, such as while the window is
+    /// hidden. Keeps the points if somebody wants them, which is slow and meant for tests.
+    bool show(*Picture picture, ?*var Photo photo) var;
+}

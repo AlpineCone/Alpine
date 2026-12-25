@@ -1,0 +1,182 @@
+/// Plays sounds, any number at once.
+
+unsafe import c "graphics/sdl.h" as sdl;
+
+/// How many numbers a second of sound has.
+public int32 samplesPerSecond = 48000;
+usize mostVoices = 32;
+
+/// Stands for a sound that `Sounds` keeps.
+public struct Sound
+{
+    internal usize number;
+}
+
+/// Stands for one time that a sound is played.
+public struct Voice
+{
+    internal usize index;
+    internal uint64 turn;
+}
+
+/// One sound that is heard now.
+struct Playing
+{
+    usize sound = 0;
+    usize place = 0;
+    uint64 turn = 0; ///< Which play this is, so that an old `Voice` does not change a new sound.
+    bool isOn = false;
+    bool repeats = false;
+    float32 volume = 1;
+    float32 heard = 0; ///< The volume that it has reached. It moves slowly, which avoids clicks.
+}
+
+/// What the thread that makes the sound works with. SDL's lock of the stream protects it.
+struct Mixer
+{
+    List<List<float32>> sounds = [];
+    [mostVoices]Playing voices = [Playing {}; mostVoices];
+
+    void mix([]var float32 result) var
+    {
+        for (var each in result)
+        {
+            each = 0;
+        }
+        for (var voice in &var voices)
+        {
+            if (!voice.isOn)
+            {
+                continue;
+            }
+            val samples = sounds[voice.sound].view();
+            for (var each in result)
+            {
+                if (voice.place == samples.length)
+                {
+                    voice.place = 0;
+                    voice.isOn = voice.repeats;
+                    if (!voice.isOn)
+                    {
+                        break;
+                    }
+                }
+                voice.heard += (voice.volume - voice.heard) * 0.002;
+                each += samples[voice.place] * voice.heard;
+                voice.place += 1;
+            }
+        }
+        // Many loud sounds together get softer instead of ugly.
+        for (var each in result)
+        {
+            each = each / (1 + abs(each) * 0.25);
+        }
+    }
+}
+
+public struct Sounds
+{
+    ?raw *var sdl.SDL_AudioStream stream = null; ///< Null if the computer cannot play anything.
+    own *Mixer mixer;
+    uint64 turns = 0;
+
+    internal this()
+    {
+        mixer = new Mixer {};
+        val spec = sdl.SDL_AudioSpec { format = sdl.SDL_AUDIO_F32LE, channels = 1, freq = samplesPerSecond };
+        raw *var Mixer place = &var *mixer;
+        raw void(?raw *var void, ?raw *var void, int32, int32) listener = give;
+        stream = unsafe sdl.SDL_OpenAudioDeviceStream(sdl.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, bitCast<sdl.SDL_AudioStreamCallback>(listener), bitCast<raw *var void>(place));
+        if (stream != null)
+        {
+            _ = sdl.SDL_ResumeAudioStreamDevice(stream);
+        }
+    }
+
+    ~this()
+    {
+        sdl.SDL_DestroyAudioStream(stream);
+    }
+
+    /// A sound from numbers between -1 and 1, `samplesPerSecond` for each second.
+    public Sound add(own List<float32> samples) var
+    {
+        if (samples.isEmpty)
+        {
+            panic("a sound cannot be empty");
+        }
+        _ = sdl.SDL_LockAudioStream(stream);
+        defer _ = sdl.SDL_UnlockAudioStream(stream);
+        mixer.sounds.add(samples);
+        return Sound { number = mixer.sounds.length - 1 };
+    }
+
+    /// Plays a sound, together with all others. If there are too many, the one that has begun first
+    /// ends for it.
+    @optionalResult
+    public Voice play(Sound sound, float32 volume = 1, bool repeats = false) var
+    {
+        _ = sdl.SDL_LockAudioStream(stream);
+        defer _ = sdl.SDL_UnlockAudioStream(stream);
+        turns += 1;
+        var usize best = 0;
+        for (i, voice in &mixer.voices)
+        {
+            if (!voice.isOn)
+            {
+                best = i;
+                break;
+            }
+            if (voice.turn < mixer.voices[best].turn)
+            {
+                best = i;
+            }
+        }
+        mixer.voices[best] = Playing { sound = sound.number, turn = turns, isOn = true, repeats = repeats, volume = volume, heard = if (repeats) 0 else volume };
+        return Voice { index = best, turn = turns };
+    }
+
+    /// Does nothing if the sound has ended.
+    public void setVolume(Voice voice, float32 volume) var
+    {
+        _ = sdl.SDL_LockAudioStream(stream);
+        defer _ = sdl.SDL_UnlockAudioStream(stream);
+        if (mixer.voices[voice.index].turn == voice.turn)
+        {
+            mixer.voices[voice.index].volume = volume;
+        }
+    }
+}
+
+/// SDL asks for more sound, on a thread of its own.
+extern "C" void give(?raw *var void place, ?raw *var void stream, int32 needed, int32 total)
+{
+    if (place == null)
+    {
+        return;
+    }
+    val mixer = unsafe &var *bitCast<raw *var Mixer>(place);
+    var [512]float32 part = [0; 512];
+    var left = cast<usize>(max(needed, 0)) / 4;
+    while (left > 0)
+    {
+        val count = min(left, part.length);
+        mixer.mix(&var part[..count]);
+        _ = unsafe sdl.SDL_PutAudioStreamData(bitCast<?raw *var sdl.SDL_AudioStream>(stream), &part, cast<int32>(count * 4));
+        left -= count;
+    }
+}
+
+test "mixing"
+{
+    var mixer = Mixer {};
+    mixer.sounds.add([0.5, 0.5, 0.5]);
+    mixer.voices[0] = Playing { isOn = true, heard = 1 };
+    mixer.voices[3] = Playing { isOn = true, repeats = true, heard = 1 };
+    var [5]float32 result = [0; 5];
+    mixer.mix(&var result[..]);
+    // Two voices for three samples, and then the one that repeats.
+    expect(abs(result[0] - 0.8) < 0.001 && abs(result[2] - 0.8) < 0.001);
+    expect(abs(result[4] - 0.5 / 1.125) < 0.001);
+    expect(!mixer.voices[0].isOn && mixer.voices[3].isOn);
+}

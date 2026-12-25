@@ -1,8 +1,8 @@
 // Finds out what every name and value in a shader is, and reports what does not fit.
 
-import program;
+import shading.program;
 import std.math;
-import syntax;
+import shading.syntax;
 
 enum State
 {
