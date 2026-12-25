@@ -63,6 +63,8 @@ struct Chain
     vk.VkSwapchainKHR handle = null;
     uint32 width = 0;
     uint32 height = 0;
+    uint32 windowWidth = 0; ///< What the window said, which can differ from the images for a moment.
+    uint32 windowHeight = 0;
     List<vk.VkImage> images = [];
     List<vk.VkImageView> views = [];
     List<vk.VkFramebuffer> targets = [];
@@ -86,6 +88,7 @@ public struct Vulkan : backend.Backend
     vk.VkSampler sampler = null;
     Chain chain = Chain {};
     bool isOutdated = false; ///< The window needs new images.
+    bool hasLostSurface = false;
     List<Frame> frames = [];
     usize frame = 0;
     uint32 image = 0;
@@ -160,12 +163,10 @@ public struct Vulkan : backend.Backend
         };
         check(vk.vkCreateInstance(&request, null, &var instance), "starting Vulkan");
         vk.alpineUseInstance(instance);
-        var sdl.VkSurfaceKHR made = null;
-        if (!sdl.SDL_Vulkan_CreateSurface(window, unsafe bitCast<sdl.VkInstance>(instance), null, &var made))
+        if (!sdl.SDL_Vulkan_CreateSurface(window, instance, null, &var surface))
         {
             panic("the window cannot be drawn on: {textOf(sdl.SDL_GetError())}");
         }
-        surface = unsafe bitCast<vk.VkSurfaceKHR>(made);
     }
 
     /// Takes a real graphics card if there is one, and prefers it to one inside of the processor.
@@ -472,10 +473,14 @@ public struct Vulkan : backend.Backend
     // ------------------------------------------------------- the images of the window
 
     /// Makes new images if the window has another size. False if it has none.
-    bool renewChain() var
+    bool renewChain(uint32 windowWidth, uint32 windowHeight) var
     {
+        if (hasLostSurface && !renewSurface())
+        {
+            return false;
+        }
         var vk.VkSurfaceCapabilitiesKHR can = vk.VkSurfaceCapabilitiesKHR {};
-        if (vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(card, surface, &var can) != vk.VK_SUCCESS)
+        if (!canGoOn(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(card, surface, &var can), "asking for the window"))
         {
             return false;
         }
@@ -484,11 +489,8 @@ public struct Vulkan : backend.Backend
         if (width == uint32Max)
         {
             // On Wayland, the window has the size of its pictures.
-            var int32 w = 0;
-            var int32 h = 0;
-            _ = sdl.SDL_GetWindowSizeInPixels(window, &var w, &var h);
-            width = clamp(cast<uint32>(w), can.minImageExtent.width, can.maxImageExtent.width);
-            height = clamp(cast<uint32>(h), can.minImageExtent.height, can.maxImageExtent.height);
+            width = clamp(windowWidth, can.minImageExtent.width, can.maxImageExtent.width);
+            height = clamp(windowHeight, can.minImageExtent.height, can.maxImageExtent.height);
         }
         if (width == 0 || height == 0)
         {
@@ -497,6 +499,8 @@ public struct Vulkan : backend.Backend
         isOutdated = false;
         _ = vk.vkDeviceWaitIdle(device);
         val old = exchange(var chain, Chain {});
+        // Phones that are held sideways turn the picture by themselves then.
+        val canStay = can.supportedTransforms & cast<uint32>(vk.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0;
         val most = if (can.maxImageCount == 0) uint32Max else can.maxImageCount;
         val request = vk.VkSwapchainCreateInfoKHR
         {
@@ -508,7 +512,7 @@ public struct Vulkan : backend.Backend
             imageExtent = vk.VkExtent2D { width = width, height = height },
             imageArrayLayers = 1,
             imageUsage = cast<uint32>(vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | can.supportedUsageFlags & cast<uint32>(vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
-            preTransform = can.currentTransform,
+            preTransform = if (canStay) vk.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR else can.currentTransform,
             compositeAlpha = alphaFrom(can.supportedCompositeAlpha),
             presentMode = vk.VK_PRESENT_MODE_FIFO_KHR,
             clipped = 1,
@@ -516,6 +520,8 @@ public struct Vulkan : backend.Backend
         };
         chain.width = width;
         chain.height = height;
+        chain.windowWidth = windowWidth;
+        chain.windowHeight = windowHeight;
         check(vk.vkCreateSwapchainKHR(device, &request, null, &var chain.handle), "making images for the window");
         endOldChain(old);
         var uint32 count = 0;
@@ -545,6 +551,37 @@ public struct Vulkan : backend.Backend
             chain.views.add(view);
             chain.targets.add(target_);
             chain.isFinished.add(makeSemaphore());
+        }
+        return true;
+    }
+
+    /// A phone takes the surface away while the player looks at another app.
+    bool renewSurface() var
+    {
+        _ = vk.vkDeviceWaitIdle(device);
+        val old = exchange(var chain, Chain {});
+        endOldChain(old);
+        vk.vkDestroySurfaceKHR(instance, surface, null);
+        surface = null;
+        hasLostSurface = !sdl.SDL_Vulkan_CreateSurface(window, instance, null, &var surface);
+        return !hasLostSurface;
+    }
+
+    /// Looks at what a function says that needs the window. False if there is no image for now.
+    bool canGoOn(vk.VkResult result, str what) var
+    {
+        if (result == vk.VK_ERROR_SURFACE_LOST_KHR)
+        {
+            hasLostSurface = true;
+        }
+        if (result == vk.VK_ERROR_SURFACE_LOST_KHR || result == vk.VK_ERROR_OUT_OF_DATE_KHR)
+        {
+            isOutdated = true;
+            return false;
+        }
+        if (result != vk.VK_SUBOPTIMAL_KHR)
+        {
+            check(result, what);
         }
         return true;
     }
@@ -779,20 +816,15 @@ public struct Vulkan : backend.Backend
     public bool show(*backend.Picture picture, ?*var backend.Photo photo) var
     {
         check(vk.vkWaitForFences(device, 1, &frames[frame].isDrawn, 1, uint64Max), "waiting for a picture");
-        val hasNewSize = picture.width != chain.width || picture.height != chain.height;
-        if ((chain.handle == null || hasNewSize || isOutdated) && !renewChain())
+        val hasNewSize = picture.width != chain.windowWidth || picture.height != chain.windowHeight;
+        if ((chain.handle == null || hasNewSize || isOutdated) && !renewChain(picture.width, picture.height))
         {
             return false;
         }
         val result = vk.vkAcquireNextImageKHR(device, chain.handle, uint64Max, frames[frame].hasImage, null, &var image);
-        if (result == vk.VK_ERROR_OUT_OF_DATE_KHR)
+        if (!canGoOn(result, "getting an image"))
         {
-            isOutdated = true;
             return false;
-        }
-        if (result != vk.VK_SUBOPTIMAL_KHR)
-        {
-            check(result, "getting an image");
         }
         send(picture.numbers);
         val commands = beginPicture(picture.sky);
@@ -1003,15 +1035,7 @@ public struct Vulkan : backend.Backend
             pSwapchains = &chain.handle,
             pImageIndices = &image,
         };
-        val result = vk.vkQueuePresentKHR(queue, &request);
-        if (result == vk.VK_ERROR_OUT_OF_DATE_KHR)
-        {
-            isOutdated = true;
-        }
-        else if (result != vk.VK_SUBOPTIMAL_KHR)
-        {
-            check(result, "showing a picture");
-        }
+        _ = canGoOn(vk.vkQueuePresentKHR(queue, &request), "showing a picture");
     }
 
     void develop(Buffer copy, *var backend.Photo photo)
