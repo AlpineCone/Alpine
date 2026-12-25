@@ -1,0 +1,263 @@
+/// Draws with shaders, on whatever graphics system the computer has.
+
+import graphics.backend;
+import graphics.outside;
+import graphics.vulkan;
+import maths;
+import shading.compile;
+import shading.program;
+import shading.syntax;
+unsafe import c "graphics/sdl.h" as sdl;
+
+/// Stands for a shader that `Graphics` keeps.
+public struct Shader
+{
+    internal uint32 number;
+}
+
+/// Stands for a texture that `Graphics` keeps.
+public struct Texture
+{
+    internal uint32 number;
+}
+
+/// The numbers that a shader gets from the program, such as the place of the camera. They have the
+/// names that the shader gives them, and keep their values from one picture to the next.
+public struct Numbers
+{
+    internal program.Block block;
+    internal List<uint8> bytes;
+
+    /// Changes one of them. The type has to be the one in the shader.
+    public void set(str name, float32 value) var
+    {
+        write(name, .Float, &value);
+    }
+
+    public void set(str name, int32 value) var
+    {
+        write(name, .Int, &value);
+    }
+
+    public void set(str name, maths.Vector2 value) var
+    {
+        write(name, .Vector2, &value);
+    }
+
+    public void set(str name, maths.Vector3 value) var
+    {
+        write(name, .Vector3, &value);
+    }
+
+    public void set(str name, maths.Color value) var
+    {
+        write(name, .Color, &value);
+    }
+
+    public void set(str name, maths.Matrix value) var
+    {
+        write(name, .Matrix, &value);
+    }
+
+    void write<T : Copyable>(str name, program.Form form, *T value) var
+    {
+        for (i, field in block.fields)
+        {
+            if (field.name.view() == name)
+            {
+                if (field.form != form)
+                {
+                    panic("'{name}' has another type in the shader than {typeName<T>()}");
+                }
+                unsafe copyMemory(&var bytes[block.offsets[i]], value, sizeOf<T>());
+                return;
+            }
+        }
+        panic("the shader has no number '{name}' in '{block.name}'");
+    }
+}
+
+/// Something to draw.
+public ref struct Drawing
+{
+    public Shader shader;
+    public []*Numbers numbers; ///< One for each block of the shader, in its order.
+    public []Texture textures = [];
+    public uint32 corners; ///< Three for each triangle. The shader knows where they are.
+    public uint32 copies = 1;
+}
+
+/// What is known about a shader after it was compiled.
+struct Known
+{
+    List<program.Block> blocks;
+    usize textures;
+}
+
+public struct Graphics
+{
+    ?raw *var sdl.SDL_Window window;
+    own *backend.Backend system;
+    List<Known> shaders = [];
+    backend.Picture picture = backend.Picture {};
+
+    internal this(?raw *var sdl.SDL_Window window_)
+    {
+        window = window_;
+        system = start(window_);
+    }
+
+    /// The window has to be made for the system.
+    internal static uint64 windowFlags()
+    {
+        comptime if (target.system == .Web)
+        {
+            return 0;
+        }
+        else if (target.system == .MacOs)
+        {
+            return sdl.SDL_WINDOW_METAL;
+        }
+        else
+        {
+            return sdl.SDL_WINDOW_VULKAN;
+        }
+    }
+
+    static own *backend.Backend start(?raw *var sdl.SDL_Window window)
+    {
+        comptime if (target.system == .Web || target.system == .MacOs)
+        {
+            return new outside.Outside(window);
+        }
+        else
+        {
+            return new vulkan.Vulkan(window);
+        }
+    }
+
+    /// Width of the window divided by its height.
+    public float32 shape => cast<float32>(picture.width) / cast<float32>(max(picture.height, 1));
+
+    /// Compiles a shader. One of the files has its pass, and one its material. Stops the program if
+    /// there is a mistake in it.
+    public Shader addShader([]compile.File files) var
+    {
+        val made = compile.compile(files) catch (error) panic("{error.describe()}");
+        if (made.blocks.length > backend.mostBlocks)
+        {
+            panic("a shader can have {backend.mostBlocks} blocks of numbers at most");
+        }
+        val number = system.addShader(made);
+        var List<program.Block> blocks = [];
+        for (block in made.blocks)
+        {
+            blocks.add(compile.copyOf(block));
+        }
+        shaders.add(Known { blocks = blocks, textures = made.textures.length });
+        return Shader { number = number };
+    }
+
+    /// The numbers of a block, with the values that the shader gives them.
+    public Numbers numbersOf(Shader shader, str block)
+    {
+        for (each in shaders[shader.number].blocks)
+        {
+            if (each.name.view() == block)
+            {
+                return Numbers { block = compile.copyOf(each), bytes = compile.firstValues(each) };
+            }
+        }
+        panic("the shader has no block '{block}'");
+    }
+
+    /// A texture with 4 bytes for each point: red, green, blue and alpha, from the top left.
+    public Texture addTexture(uint32 width, uint32 height, []uint8 points) var
+    {
+        if (points.isEmpty || points.length != cast<usize>(width) * height * 4)
+        {
+            panic("a texture of {width} by {height} points needs 4 bytes for each of them");
+        }
+        return Texture { number = system.addTexture(width, height, points) };
+    }
+
+    /// Starts a picture in the size that the window has now.
+    internal void begin() var
+    {
+        var int32 width = 0;
+        var int32 height = 0;
+        _ = sdl.SDL_GetWindowSizeInPixels(window, &var width, &var height);
+        picture.width = cast<uint32>(max(width, 0));
+        picture.height = cast<uint32>(max(height, 0));
+        picture.sky = maths.Color {};
+        picture.numbers.clear();
+        picture.textures.clear();
+        picture.draws.clear();
+    }
+
+    /// What is seen where nothing is drawn.
+    public void setSky(maths.Color sky) var
+    {
+        picture.sky = sky;
+    }
+
+    public void draw(Drawing drawing) var
+    {
+        val shader = &shaders[drawing.shader.number];
+        if (drawing.numbers.length != shader.blocks.length || drawing.textures.length != shader.textures)
+        {
+            panic("the shader needs {shader.blocks.length} blocks of numbers and {shader.textures} textures");
+        }
+        var draw_ = backend.Draw
+        {
+            shader = drawing.shader.number,
+            firstTexture = cast<uint32>(picture.textures.length),
+            corners = drawing.corners,
+            copies = drawing.copies,
+        };
+        for (i, numbers in drawing.numbers)
+        {
+            val block = &shaders[drawing.shader.number].blocks[i];
+            if (numbers.block.name != block.name || numbers.bytes.length != block.size)
+            {
+                panic("block {i} of the shader is '{block.name}', and not '{numbers.block.name}'");
+            }
+            draw_.places[i] = place(i, numbers.bytes);
+        }
+        for (texture in drawing.textures)
+        {
+            picture.textures.add(texture.number);
+        }
+        picture.draws.add(draw_);
+    }
+
+    /// Puts the bytes of a block into the picture. Many things in a row have the same camera, for
+    /// example, which is sent once.
+    uint32 place(usize block, []uint8 bytes) var
+    {
+        if (!picture.draws.isEmpty)
+        {
+            val before = cast<usize>(picture.draws[picture.draws.length - 1].places[block]);
+            if (before + bytes.length <= picture.numbers.length && picture.numbers[before..before + bytes.length] == bytes)
+            {
+                return cast<uint32>(before);
+            }
+        }
+        val first = picture.numbers.length;
+        picture.numbers.addAll(bytes);
+        while (picture.numbers.length % backend.blockStep != 0)
+        {
+            picture.numbers.add(0);
+        }
+        return cast<uint32>(first);
+    }
+
+    internal bool show(?*var backend.Photo photo) var
+    {
+        if (picture.width == 0 || picture.height == 0)
+        {
+            return false;
+        }
+        return system.show(&picture, photo);
+    }
+}

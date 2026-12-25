@@ -4,7 +4,7 @@ name: Shaders
 
 on:
   push:
-    paths: ["experiments/shaders/**", ".github/workflows/shaders.yml"]
+    paths: ["tests/shaders/**", ".github/workflows/shaders.yml"]
   workflow_dispatch:
 
 permissions:
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Draw with Metal
-        working-directory: experiments/shaders
+        working-directory: tests/shaders
         run: |
           mkdir -p out
           swiftc -O -o out/metal hosts/metal.swift
@@ -33,4 +33,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: metal
-          path: experiments/shaders/out/*.png
+          path: tests/shaders/out/*.png

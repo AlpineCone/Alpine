@@ -1,0 +1,7 @@
+/// The whole engine. A game imports the parts that it needs, such as `alpine.app`.
+
+public import app;
+public import graphics;
+public import input;
+public import maths;
+public import sound;

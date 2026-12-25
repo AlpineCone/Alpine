@@ -1,0 +1,153 @@
+/// Vectors, colors and matrices.
+
+import std.math;
+
+public struct Vector2
+{
+    public float32 x = 0;
+    public float32 y = 0;
+
+    public Vector2 operator +(Vector2 other)
+    {
+        return Vector2 { x = x + other.x, y = y + other.y };
+    }
+
+    public Vector2 operator -(Vector2 other)
+    {
+        return Vector2 { x = x - other.x, y = y - other.y };
+    }
+
+    public Vector2 operator *(float32 factor)
+    {
+        return Vector2 { x = x * factor, y = y * factor };
+    }
+
+    public float32 length()
+    {
+        return math.sqrt(x * x + y * y);
+    }
+}
+
+/// `x` goes right, `y` up, and `z` toward the viewer.
+public struct Vector3
+{
+    public float32 x = 0;
+    public float32 y = 0;
+    public float32 z = 0;
+
+    public Vector3 operator +(Vector3 other)
+    {
+        return Vector3 { x = x + other.x, y = y + other.y, z = z + other.z };
+    }
+
+    public Vector3 operator -(Vector3 other)
+    {
+        return Vector3 { x = x - other.x, y = y - other.y, z = z - other.z };
+    }
+
+    public Vector3 operator *(float32 factor)
+    {
+        return Vector3 { x = x * factor, y = y * factor, z = z * factor };
+    }
+
+    public float32 length()
+    {
+        return math.sqrt(dot(this, this));
+    }
+
+    /// The same direction with a length of 1. A vector without a length stays as it is.
+    public Vector3 normalized()
+    {
+        val length_ = length();
+        return if (length_ > 0) this * (1 / length_) else this;
+    }
+}
+
+public float32 dot(Vector3 a, Vector3 b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+public Vector3 cross(Vector3 a, Vector3 b)
+{
+    return Vector3 { x = a.y * b.z - a.z * b.y, y = a.z * b.x - a.x * b.z, z = a.x * b.y - a.y * b.x };
+}
+
+/// Every part goes from 0 to 1, as on the screen. 1 for `a` hides what is behind it.
+public struct Color
+{
+    public float32 r = 0;
+    public float32 g = 0;
+    public float32 b = 0;
+    public float32 a = 1;
+}
+
+/// Four columns of four numbers. A point is a column on the right side: `matrix * point`.
+public struct Matrix
+{
+    public [16]float32 numbers = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+    public Matrix operator *(Matrix other)
+    {
+        var result = Matrix {};
+        for (column in 0..4)
+        {
+            for (row in 0..4)
+            {
+                var float32 sum = 0;
+                for (i in 0..4)
+                {
+                    sum += numbers[cast<usize>(i * 4 + row)] * other.numbers[cast<usize>(column * 4 + i)];
+                }
+                result.numbers[cast<usize>(column * 4 + row)] = sum;
+            }
+        }
+        return result;
+    }
+}
+
+/// Turns the world so that the eye is in its middle and looks along `-z`.
+public Matrix lookAt(Vector3 eye, Vector3 target, Vector3 up = Vector3 { y = 1 })
+{
+    val back = (eye - target).normalized();
+    val right = cross(up, back).normalized();
+    val above = cross(back, right);
+    return Matrix
+    {
+        numbers = [
+            right.x, above.x, back.x, 0,
+            right.y, above.y, back.y, 0,
+            right.z, above.z, back.z, 0,
+            -dot(right, eye), -dot(above, eye), -dot(back, eye), 1,
+        ],
+    };
+}
+
+/// What is farther away gets smaller. `angle` is how much is seen from the bottom to the top, in
+/// radians, and `shape` is the width of the picture divided by its height.
+public Matrix perspective(float32 angle, float32 shape, float32 nearest, float32 farthest)
+{
+    val height = 1 / math.tan(angle / 2);
+    val depth = farthest / (nearest - farthest);
+    return Matrix
+    {
+        numbers = [
+            height / shape, 0, 0, 0,
+            0, height, 0, 0,
+            0, 0, depth, -1,
+            0, 0, nearest * depth, 0,
+        ],
+    };
+}
+
+test "a camera"
+{
+    val eye = Vector3 { x = 0, y = 0, z = 5 };
+    val camera = perspective(cast<float32>(math.pi) / 2, 1, 1, 9) * lookAt(eye, Vector3 {});
+    // The middle of the world is 5 away, and stays in the middle of the picture.
+    expect(camera.numbers[12] == 0 && camera.numbers[13] == 0 && camera.numbers[15] == 5);
+    // The nearest point has the depth 0, and the farthest 1.
+    val near = camera.numbers[10] * 4 + camera.numbers[14];
+    val far = camera.numbers[10] * -4 + camera.numbers[14];
+    expect(abs(near) < 0.0001 && abs(far / 9 - 1) < 0.0001);
+}

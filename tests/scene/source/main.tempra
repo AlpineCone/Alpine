@@ -1,0 +1,217 @@
+/// Snowy hills that turn around. The arrow keys or dragging move the camera, and Space rings a bell.
+
+import alpine.app;
+import alpine.graphics;
+import alpine.maths;
+import alpine.shading.compile;
+import alpine.sound;
+import std.console;
+import std.files;
+import std.math;
+
+extern "C"
+{
+    bool wantsPhoto(); // The one in page.js, as the next one.
+    void sendPhoto(raw *uint8 bytes, usize length);
+}
+
+struct Scene : app.Game
+{
+    ?string pictureFile;
+    ?graphics.Shader snow = null;
+    ?graphics.Numbers frame = null;
+    ?graphics.Numbers material = null;
+    ?graphics.Texture tracks = null;
+    ?sound.Sound bell = null;
+    ?sound.Voice wind = null;
+    float32 angle = 0.65;
+    float32 angleBefore = 0.65;
+    float32 height = 4.2;
+    float32 speed = 0;
+
+    public void start(*var app.App it) var
+    {
+        val shader = it.graphics.addShader([
+            compile.File { name = "forward.ridge", text = embed("forward.ridge").asText() },
+            compile.File { name = "snow.ridge", text = embed("snow.ridge").asText() },
+        ]);
+        snow = shader;
+        frame = it.graphics.numbersOf(shader, "frame");
+        material = it.graphics.numbersOf(shader, "Snow");
+        tracks = it.graphics.addTexture(64, 64, skiTracks());
+        bell = it.sounds.add(ring());
+        val blowing = it.sounds.add(blow());
+        wind = it.sounds.play(blowing, 0.3, true);
+    }
+
+    public void update(*var app.App it) var
+    {
+        angleBefore = angle;
+        val wanted = it.input.between(.Left, .Right) * 1.5;
+        speed += (0.12 + wanted - speed) * 0.1;
+        angle += speed * app.step;
+        height = clamp(height + it.input.between(.Down, .Up) * 3 * app.step, 1.5, 9);
+        if (it.input.pointer.isDown)
+        {
+            angle -= it.input.movedX * 4;
+            height = clamp(height + it.input.movedY * 6, 1.5, 9);
+        }
+        if (it.input.wasPressed(.Space) && bell != null)
+        {
+            it.sounds.play(bell, 0.5);
+        }
+        if (wind != null)
+        {
+            // Faster turns sound like more wind.
+            it.sounds.setVolume(wind, 0.2 + abs(speed) * 0.4);
+        }
+        if (it.input.wasPressed(.Escape))
+        {
+            it.quit();
+        }
+    }
+
+    public void draw(*var app.App it, float32 part) var
+    {
+        if (pictureFile != null && it.lastPhoto() != null)
+        {
+            save(it, pictureFile.view());
+            it.quit();
+            return;
+        }
+        if (it.steps == 60 && pictureFile != null)
+        {
+            it.takePhoto();
+        }
+        val sky = maths.Color { r = 0.35, g = 0.55, b = 0.85 };
+        // The shader makes its colors brighter for the screen, and nobody does that for this one.
+        it.graphics.setSky(maths.Color { r = math.pow(sky.r, 0.4545), g = math.pow(sky.g, 0.4545), b = math.pow(sky.b, 0.4545) });
+        if (snow == null || frame == null || material == null || tracks == null)
+        {
+            return;
+        }
+        val now = angleBefore + (angle - angleBefore) * part;
+        val eye = maths.Vector3 { x = math.sin(now) * 10.7, y = height, z = math.cos(now) * 10.7 };
+        val seen = maths.perspective(0.87, it.graphics.shape, 0.1, 60) * maths.lookAt(eye, maths.Vector3 { y = -0.3 });
+        frame.set("camera", seen);
+        frame.set("eye", eye);
+        frame.set("time", (cast<float32>(it.steps) + part) * app.step);
+        frame.set("sun", maths.Vector3 { x = 0.5, y = 0.6, z = -0.35 }.normalized());
+        frame.set("fogStart", 9.0);
+        frame.set("sky", sky);
+        it.graphics.draw(graphics.Drawing { shader = snow, numbers = [&frame, &material], textures = [tracks], corners = 64 * 64 * 6 });
+    }
+
+    /// Three numbers would be enough for a picture, but the fourth is always 255.
+    void save(*app.App it, str name)
+    {
+        val photo = it.lastPhoto() ?? return;
+        val head = "P6\n{photo.width} {photo.height}\n255\n";
+        var bytes = head.view().bytes().toList();
+        for (i, each in photo.points)
+        {
+            if (i % 4 != 3)
+            {
+                bytes.add(each);
+            }
+        }
+        comptime if (target.system == .Web)
+        {
+            unsafe sendPhoto(bytes.view().pointer, bytes.length);
+        }
+        else
+        {
+            files.writeBytes(name, bytes) catch (error)
+            {
+                console.printErrorLine("{name}: {error}");
+            }
+        }
+    }
+}
+
+/// Two tracks of a ski, 64 by 64 points.
+List<uint8> skiTracks()
+{
+    var List<uint8> points = [];
+    for (y in 0..64)
+    {
+        for (x in 0..64)
+        {
+            val middle = 20 + 6 * math.sin(cast<float32>(y) / 64 * 2 * cast<float32>(math.pi));
+            val away = cast<float32>(x) - middle;
+            points.add(if (min(abs(away), abs(away - 9)) < 2.2) 230 else 15);
+            points.addAll([0, 0, 255]);
+        }
+    }
+    return points;
+}
+
+/// Four tones that fade away, the high ones first.
+List<float32> ring()
+{
+    val tones = [880.0, 1318.5, 2217.5, 3520.0];
+    var List<float32> samples = [];
+    for (i in 0..sound.samplesPerSecond * 2)
+    {
+        val time = cast<float64>(i) / cast<float64>(sound.samplesPerSecond);
+        var sum = 0.0;
+        for (k, tone in tones)
+        {
+            sum += math.sin(time * tone * 2 * math.pi) * math.exp(-time * (2 + cast<float64>(k) * 1.5)) * 0.3;
+        }
+        samples.add(cast<float32>(sum));
+    }
+    return samples;
+}
+
+/// Noise without its high tones. The end goes over into the beginning.
+List<float32> blow()
+{
+    val length = cast<usize>(sound.samplesPerSecond) * 4;
+    val overlap = length / 8;
+    var uint32 random = 1;
+    var float32 low = 0;
+    var float32 lower = 0;
+    var List<float32> samples = [];
+    for (i in 0..length + overlap)
+    {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        low += (cast<float32>(random) / 4294967296.0 - 0.5 - low) * 0.05;
+        lower += (low - lower) * 0.05;
+        if (i < length)
+        {
+            samples.add(lower * 6);
+        }
+        else
+        {
+            val part = cast<float32>(i - length) / cast<float32>(overlap);
+            samples[i - length] = samples[i - length] * part + lower * 6 * (1 - part);
+        }
+    }
+    return samples;
+}
+
+/// `scene` shows the hills. `scene picture.ppm` saves the picture after a second, and ends.
+int32 main([]string arguments)
+{
+    var ?string file = null;
+    comptime if (target.system == .Web)
+    {
+        file = if (unsafe wantsPhoto()) string("photo") else null;
+    }
+    else
+    {
+        file = if (arguments.length > 0) arguments[0].clone() else null;
+    }
+    var settings = app.Settings { title = "Alpine" };
+    if (file != null)
+    {
+        // Small enough for the screens of the computers that run the tests.
+        settings.isTest = true;
+        settings.width = 960;
+        settings.height = 540;
+    }
+    return app.run(settings, new Scene { pictureFile = file });
+}

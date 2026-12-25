@@ -1,18 +1,18 @@
 // Compiles a shader for all graphics systems:
 //
-//     shade library.ridge forward.ridge snow.ridge out/snow
+//     shade forward.ridge snow.ridge out/snow
 //
 // That writes out/snow.wgsl for browsers, out/snow.metal, and out/snow.spv for Vulkan.
 
-import check;
-import program;
+import shading.compile;
+import shading.program;
+import shading.spirv;
+import shading.syntax;
+import shading.text;
 import std.console;
 import std.files;
 import std.json;
-import spirv;
 import std.processes;
-import syntax;
-import text;
 
 !void main([]string arguments)
 {
@@ -22,18 +22,21 @@ import text;
         processes.exit(2);
     }
     val target = &arguments[arguments.length - 1];
-    var List<syntax.Node> trees = [];
-    for (file in arguments[..arguments.length - 1])
+    val names = arguments[..arguments.length - 1];
+    var List<string> texts = [];
+    for (name in names)
     {
-        val content = try files.readText(file);
-        trees.add(syntax.read(file, content) catch (error)
-        {
-            stop(error);
-        });
+        texts.add(try files.readText(name));
     }
-    val shader = check.check(trees) catch (error)
+    var List<compile.File> sources = [];
+    for (i, name in names)
     {
-        stop(error);
+        sources.add(compile.File { name = name, text = texts[i] });
+    }
+    val shader = compile.compile(sources) catch (error)
+    {
+        console.printErrorLine("{error.describe()}");
+        processes.exit(1);
     };
     try files.writeText("{*target}.wgsl", text.webText(shader));
     try files.writeText("{*target}.metal", text.metalText(shader));
@@ -55,19 +58,13 @@ import text;
             var List<float32> values = [];
             if (field.value != null)
             {
-                addNumbers(var values, field.value);
+                compile.addNumbers(var values, field.value);
             }
             fields.add(Field { name = field.name.clone(), offset = block.offsets[i], count = program.sizeOfType(field.form) / 4, isWhole = field.form == .Int, values = values });
         }
         blocks.add(Block { name = block.name.clone(), size = block.size, fields = fields });
     }
     try files.writeText("{*target}.json", json.write(blocks, 2));
-}
-
-never stop(syntax.Error error)
-{
-    console.printErrorLine("{error.describe()}");
-    processes.exit(1);
 }
 
 /// What the program has to know to send its numbers.
@@ -85,36 +82,4 @@ struct Field
     public usize count; ///< How many numbers it has.
     public bool isWhole;
     public List<float32> values; ///< The ones from the shader, if it has any.
-}
-
-/// The numbers of a fixed value.
-void addNumbers(var List<float32> numbers, program.Value value)
-{
-    switch (value.what)
-    {
-        .Number(number) => numbers.add(number),
-        .Whole(number) => numbers.add(cast<float32>(number)),
-        .Negative =>
-        {
-            val first = numbers.length;
-            addNumbers(var numbers, value.parts[0]);
-            for (var each in &var numbers[first..])
-            {
-                each = -each;
-            }
-        }
-        else =>
-        {
-            val first = numbers.length;
-            for (part in value.parts)
-            {
-                addNumbers(var numbers, part);
-            }
-            // One number for a whole vector.
-            while (numbers.length > first && numbers.length - first < program.lengthOf(value.form))
-            {
-                numbers.add(numbers[numbers.length - 1]);
-            }
-        }
-    }
 }

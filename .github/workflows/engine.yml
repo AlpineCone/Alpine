@@ -1,0 +1,176 @@
+# Builds the test scene for each system, runs it, and compares its picture with tests/scene/scene.png.
+name: Engine
+
+on:
+  push:
+    paths-ignore: ["experiments/**", "**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TEMPRA_BRANCH: main
+  # Goes back to 'main' when its support for the web is merged.
+  PACKAGES_BRANCH: claude/project-thread-6b440u
+
+jobs:
+  scene:
+    name: Scene (${{ matrix.package }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: linux-x64, runner: ubuntu-24.04 }
+          - { package: linux-arm64, runner: ubuntu-24.04-arm }
+          - { package: windows-x64, runner: windows-2025 }
+          - { package: macos-arm64, runner: macos-15 }
+          - { package: macos-x64, runner: macos-15-intel }
+          - { package: web, runner: ubuntu-24.04 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the newest compiler
+        id: compiler
+        run: |
+          name="tempra-${{ matrix.package == 'web' && 'linux-x64' || matrix.package }}"
+          # The runs of a branch, newest first. The compiler is there before the tests of the editor end.
+          for run in $(gh api "repos/AlpineCone/Tempra/actions/workflows/test.yml/runs?branch=$TEMPRA_BRANCH&per_page=10" --jq '.workflow_runs[].id'); do
+            count=$(gh api "repos/AlpineCone/Tempra/actions/runs/$run/artifacts?name=$name" --jq '.total_count')
+            if [ "$count" != 0 ]; then
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              echo "name=$name" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "no run has $name" >&2
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.compiler.outputs.name }}
+          path: compiler
+          repository: AlpineCone/Tempra
+          run-id: ${{ steps.compiler.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Prepare
+        run: |
+          chmod +x compiler/*
+          echo "TEMPRA=$PWD/compiler/tempra" >> "$GITHUB_ENV"
+          compiler/tempra vendor https://github.com/AlpineCone/TempraPackages "$PACKAGES_BRANCH" sdl
+          python3 -m venv python || python -m venv python
+          if [ -e python/bin ]; then tools=python/bin; else tools=python/Scripts; fi
+          "$tools/python" -m pip install --quiet pillow
+          echo "PYTHON=$PWD/$tools/python" >> "$GITHUB_ENV"
+          mkdir files
+      - name: Build
+        working-directory: tests/scene
+        run: '"$TEMPRA" build -O2 ${{ matrix.package == ''web'' && ''--target web'' || '''' }}'
+      - name: Tests in the code
+        if: matrix.package != 'web'
+        run: '"$TEMPRA" test'
+      - name: Run on Linux
+        if: startsWith(matrix.package, 'linux')
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb libxcursor1 libxi6 libxrandr2 libxss1 libxfixes3 libvulkan1 mesa-vulkan-drivers
+          SDL_AUDIO_DRIVER=dummy xvfb-run -a "$PYTHON" tests/scene/test.py tests/scene/build/O2/scene files/scene.ppm
+      - name: Run on macOS
+        if: startsWith(matrix.package, 'macos')
+        run: '"$PYTHON" tests/scene/test.py tests/scene/build/O2/scene files/scene.ppm'
+      - name: Run on Windows
+        if: startsWith(matrix.package, 'windows')
+        run: |
+          # There is no graphics card. Chrome brings a Vulkan that draws with the processor.
+          folder=$(dirname "$(find "/c/Program Files/Google/Chrome/Application" -name vk_swiftshader_icd.json | head -1)")
+          export SDL_VULKAN_LIBRARY=$(cygpath -w "$folder/vulkan-1.dll")
+          export VK_DRIVER_FILES=$(cygpath -w "$folder/vk_swiftshader_icd.json")
+          export VK_ICD_FILENAMES=$VK_DRIVER_FILES
+          SDL_AUDIO_DRIVER=dummy "$PYTHON" tests/scene/test.py tests/scene/build/O2/scene.exe files/scene.ppm
+      - name: Run in a browser
+        if: matrix.package == 'web'
+        run: |
+          npx --yes @puppeteer/browsers install chrome-headless-shell@stable --path browser
+          "$PYTHON" tests/scene/test.py tests/scene/build/web/O2 files/scene.ppm "$(find browser -name chrome-headless-shell -type f)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scene-${{ matrix.package }}
+          path: |
+            files/*.png
+            files/*.log
+
+  android:
+    name: Scene (android)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ID: dev.alpine.scene
+      IMAGE: system-images;android-34;google_apis;x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the newest compiler
+        id: compiler
+        run: |
+          for run in $(gh api "repos/AlpineCone/Tempra/actions/workflows/test.yml/runs?branch=$TEMPRA_BRANCH&per_page=10" --jq '.workflow_runs[].id'); do
+            count=$(gh api "repos/AlpineCone/Tempra/actions/runs/$run/artifacts?name=tempra-linux-x64" --jq '.total_count')
+            if [ "$count" != 0 ]; then echo "run=$run" >> "$GITHUB_OUTPUT"; exit 0; fi
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: tempra-linux-x64
+          path: compiler
+          repository: AlpineCone/Tempra
+          run-id: ${{ steps.compiler.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Build
+        run: |
+          chmod +x compiler/*
+          tempra="$PWD/compiler/tempra"
+          "$tempra" vendor https://github.com/AlpineCone/TempraPackages "$PACKAGES_BRANCH" sdl
+          cd tests/scene
+          "$tempra" build -O2 --target arm64-android
+          "$tempra" build -O2 --target x64-android
+          mkdir ../../files
+          python3 ../../tools/android.py ../../files/scene.apk --id "$ID" --title "Alpine scene" build/*-android/O2/libscene.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scene-android
+          path: files/scene.apk
+      - name: Start a virtual phone
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$tools/sdkmanager" --install "$IMAGE" emulator platform-tools > /dev/null
+          echo no | "$tools/avdmanager" create avd --name phone --package "$IMAGE" --device pixel_5
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > files/phone.log 2>&1 &
+          timeout 300 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+      - name: Run
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" install files/scene.apk
+          "$adb" logcat -c
+          picture="/data/data/$ID/cache/scene.ppm"
+          "$adb" shell am start -W -n "$ID/alpine.GameActivity" --esa arguments "$picture"
+          for _ in $(seq 60); do
+            sleep 2
+            if "$adb" shell run-as "$ID" ls "$picture" > /dev/null 2>&1; then sleep 2; break; fi
+          done
+          "$adb" exec-out screencap -p > files/screen.png || true
+          "$adb" logcat -d > files/all.log
+          grep -i "tempra\|SDL\|alpine\|DEBUG \|AndroidRuntime" files/all.log | tail -80
+          "$adb" exec-out run-as "$ID" cat "$picture" > files/scene.ppm
+          pip install --quiet --break-system-packages pillow
+          python3 tests/scene/test.py look files/scene.ppm
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scene-android-pictures
+          path: |
+            files/*.png
+            files/*.log

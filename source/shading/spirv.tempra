@@ -1,7 +1,7 @@
 // Writes a shader as SPIR-V, the format that Vulkan reads. It is a list of numbers, where each
 // instruction begins with its length and its kind.
 
-import program;
+import shading.program;
 
 enum Storage : uint32
 {

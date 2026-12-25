@@ -1,0 +1,225 @@
+/// Opens the window, and calls the game for each step and each picture.
+
+import graphics;
+import graphics.backend;
+import input;
+import sound;
+import std.console;
+import std.system;
+unsafe import c "graphics/sdl.h" as sdl;
+
+/// The game moves in steps that are always this long, in seconds. So it acts the same on fast and
+/// slow computers.
+public float32 step = 1.0 / 60;
+uint64 stepTime = 1_000_000_000 / 60;
+
+/// What a game consists of.
+public interface Game
+{
+    /// Once, when everything is ready.
+    void start(*var App app) var;
+
+    /// 60 times in each second.
+    void update(*var App app) var;
+
+    /// For every picture. `part` says how far the time is between the last step and the next one,
+    /// from 0 to 1. Pictures are smooth if everything is drawn in between.
+    void draw(*var App app, float32 part) var;
+}
+
+public struct Settings
+{
+    public string title;
+    public int32 width = 1280;
+    public int32 height = 720;
+    /// One step for each picture, however long it takes. Then tests always get the same pictures.
+    public bool isTest = false;
+}
+
+public struct App
+{
+    public graphics.Graphics graphics;
+    public input.Input input = input.Input {};
+    public sound.Sounds sounds;
+    public uint64 steps = 0; ///< Since the start of the game.
+    public uint64 pictures = 0;
+    bool isOver = false;
+    ?own *backend.Photo photo = null;
+    bool wantsPhoto = false;
+
+    /// Ends the game after this step or picture.
+    public void quit() var
+    {
+        isOver = true;
+    }
+
+    /// Keeps the points of the next picture. That is slow and meant for tests.
+    public void takePhoto() var
+    {
+        wantsPhoto = true;
+    }
+
+    /// The last photo, if there is one.
+    public ?*backend.Photo lastPhoto()
+    {
+        return if (photo == null) null else &*photo;
+    }
+}
+
+/// Everything while the game runs.
+struct Running
+{
+    Settings settings;
+    own *Game game;
+    ?raw *var sdl.SDL_Window window = null;
+    ?own *App app = null;
+    bool hasStarted = false;
+    uint64 before = 0;
+    uint64 waiting = 0; ///< Time that has passed without a step for it.
+
+    sdl.SDL_AppResult begin() var
+    {
+        if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO))
+        {
+            return complain("there is no screen");
+        }
+        // Without sound, the game goes on in silence.
+        _ = sdl.SDL_InitSubSystem(sdl.SDL_INIT_AUDIO);
+        val flags = sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY | graphics.Graphics.windowFlags();
+        val title = "{settings.title}\0";
+        window = unsafe sdl.SDL_CreateWindow(title.view().pointer, settings.width, settings.height, flags);
+        if (window == null)
+        {
+            return complain("the window cannot be opened");
+        }
+        comptime if (target.system == .Web)
+        {
+            _ = sdl.SDL_SetWindowFillDocument(window, true);
+        }
+        app = new App { graphics = graphics.Graphics(window), sounds = sound.Sounds() };
+        return sdl.SDL_APP_CONTINUE;
+    }
+
+    sdl.SDL_AppResult complain(str what)
+    {
+        console.printErrorLine("{what}: {if (sdl.SDL_GetError() == null) "" else unsafe system.textFromC(sdl.SDL_GetError() ?? "".pointer)}");
+        return sdl.SDL_APP_FAILURE;
+    }
+
+    /// Does the steps that are due, and draws a picture.
+    sdl.SDL_AppResult goOn() var
+    {
+        if (app == null)
+        {
+            return sdl.SDL_APP_FAILURE;
+        }
+        val it = &var *app;
+        val now = sdl.SDL_GetTicksNS();
+        if (!hasStarted)
+        {
+            hasStarted = true;
+            before = now;
+            it.graphics.begin();
+            game.start(it);
+        }
+        // After a long pause, the game does not try to catch up.
+        waiting += if (settings.isTest) stepTime else min(now - before, stepTime * 15);
+        before = now;
+        while (waiting >= stepTime && !it.isOver)
+        {
+            waiting -= stepTime;
+            game.update(it);
+            it.steps += 1;
+            it.input.forget();
+        }
+        if (it.isOver)
+        {
+            return sdl.SDL_APP_SUCCESS;
+        }
+        it.graphics.begin();
+        game.draw(it, cast<float32>(waiting) / cast<float32>(stepTime));
+        var ?*var backend.Photo photo = null;
+        if (it.wantsPhoto)
+        {
+            it.photo = new backend.Photo {};
+            photo = it.photo;
+        }
+        if (it.graphics.show(photo))
+        {
+            it.pictures += 1;
+            it.wantsPhoto = false;
+        }
+        else if (!settings.isTest)
+        {
+            sdl.SDL_Delay(10); // Nothing waits for the screen now.
+        }
+        return if (it.isOver) sdl.SDL_APP_SUCCESS else sdl.SDL_APP_CONTINUE;
+    }
+
+    sdl.SDL_AppResult hear(*sdl.SDL_Event event) var
+    {
+        if (unsafe event.type == sdl.SDL_EVENT_QUIT)
+        {
+            return sdl.SDL_APP_SUCCESS;
+        }
+        if (app != null)
+        {
+            var int32 width = 0;
+            var int32 height = 0;
+            _ = sdl.SDL_GetWindowSize(window, &var width, &var height);
+            app.input.hear(event, cast<float32>(max(width, 1)), cast<float32>(max(height, 1)));
+        }
+        return sdl.SDL_APP_CONTINUE;
+    }
+}
+
+/// The game for the first function that SDL calls. The others get it from SDL.
+var ?raw *var Running starting = null;
+
+/// Runs a game until it ends. This is all that `main` has to do.
+public int32 run(own Settings settings, own *Game game)
+{
+    unsafe
+    {
+        starting = giveUp(new Running { settings = settings, game = game });
+        return sdl.SDL_EnterAppMainCallbacks(0, null, begin, goOn, hear, end);
+    }
+}
+
+extern "C" sdl.SDL_AppResult begin(?raw *var ?raw *var void state, int32 count, ?raw *var ?raw *var char8 values)
+{
+    unsafe
+    {
+        val running = starting ?? return sdl.SDL_APP_FAILURE;
+        if (state != null)
+        {
+            *state = running;
+        }
+        return (*running).begin();
+    }
+}
+
+extern "C" sdl.SDL_AppResult goOn(?raw *var void state)
+{
+    return if (state == null) sdl.SDL_APP_FAILURE else unsafe (*bitCast<raw *var Running>(state)).goOn();
+}
+
+extern "C" sdl.SDL_AppResult hear(?raw *var void state, ?raw *var sdl.SDL_Event event)
+{
+    return if (state == null || event == null) sdl.SDL_APP_FAILURE else unsafe (*bitCast<raw *var Running>(state)).hear(&*event);
+}
+
+/// First ends everything that draws and plays, and then the window.
+extern "C" void end(?raw *var void state, sdl.SDL_AppResult result)
+{
+    unsafe
+    {
+        if (state != null)
+        {
+            val running = bitCast<raw *var Running>(state);
+            val window = (*running).window;
+            _ = takeBack(running);
+            sdl.SDL_DestroyWindow(window);
+        }
+    }
+}

@@ -1,0 +1,98 @@
+/// Draws with Metal or WebGPU. Their side of it is in native/metal.m and native/web.js, which have
+/// the same functions.
+
+import graphics.backend;
+import shading.program;
+import shading.text;
+unsafe import c "sdl.h" as sdl;
+
+extern "C"
+{
+    void alpineStart(?raw *var void layer);
+    uint32 alpineAddShader(raw *uint8 code, usize length, raw *uint32 blockSizes, uint32 blocks, uint32 textures);
+    uint32 alpineAddTexture(uint32 width, uint32 height, raw *uint8 points);
+    void alpineSend(raw *uint8 numbers, usize length);
+    void alpineSetSky(float32 r, float32 g, float32 b, float32 a);
+    bool alpineShow(uint32 width, uint32 height, raw *backend.Draw draws, usize count, raw *uint32 textures, ?raw *var uint8 photo);
+}
+
+public struct Outside : backend.Backend
+{
+    ?raw *var void view = null; ///< Where Metal draws. A browser does not need it.
+
+    public this(?raw *var sdl.SDL_Window window)
+    {
+        comptime if (target.system == .Web)
+        {
+            unsafe alpineStart(null);
+        }
+        else
+        {
+            view = sdl.SDL_Metal_CreateView(window);
+            unsafe alpineStart(sdl.SDL_Metal_GetLayer(view));
+        }
+    }
+
+    ~this()
+    {
+        comptime if (target.system != .Web)
+        {
+            sdl.SDL_Metal_DestroyView(view);
+        }
+    }
+
+    public uint32 addShader(program.Program shader) var
+    {
+        val code = codeOf(shader);
+        var [backend.mostBlocks]uint32 sizes = [0; backend.mostBlocks];
+        for (i, block in shader.blocks)
+        {
+            sizes[i] = cast<uint32>(block.size);
+        }
+        val bytes = code.view().bytes();
+        val blocks = cast<uint32>(shader.blocks.length);
+        return unsafe alpineAddShader(bytes.pointer, bytes.length, &sizes[0], blocks, cast<uint32>(shader.textures.length));
+    }
+
+    string codeOf(program.Program shader)
+    {
+        comptime if (target.system == .Web)
+        {
+            return text.webText(shader);
+        }
+        else
+        {
+            return text.metalText(shader);
+        }
+    }
+
+    public uint32 addTexture(uint32 width, uint32 height, []uint8 points) var
+    {
+        return unsafe alpineAddTexture(width, height, points.pointer);
+    }
+
+    public bool show(*backend.Picture picture, ?*var backend.Photo photo) var
+    {
+        var ?raw *var uint8 points = null;
+        if (photo != null)
+        {
+            photo.width = picture.width;
+            photo.height = picture.height;
+            photo.points.clear();
+            for (_ in 0..cast<usize>(picture.width) * picture.height * 4)
+            {
+                photo.points.add(0);
+            }
+            points = &var photo.points[0];
+        }
+        val sky = picture.sky;
+        unsafe
+        {
+            alpineSend(picture.numbers.view().pointer, picture.numbers.length);
+            alpineSetSky(sky.r, sky.g, sky.b, sky.a);
+            val draws = picture.draws.view();
+            val textures = picture.textures.view();
+            return alpineShow(picture.width, picture.height, draws.pointer, draws.length, textures.pointer, points);
+        }
+    }
+}

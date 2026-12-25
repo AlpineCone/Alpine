@@ -5,7 +5,7 @@ Small programs that answer questions before the engine is built. They are not pa
 | Folder | Question | Answer |
 |---|---|---|
 | [`storage`](storage) | Does storing game objects read well in Tempra, and is it as fast as in C++? | Yes to both |
-| [`shaders`](shaders) | Can one shader, written in Alpine's language, run on Vulkan, Metal and WebGPU? | Yes, more than 99.8% of the points differ by at most one step of 255 |
+| [`shaders`](../tests/shaders) | Can one shader, written in Alpine's language, run on Vulkan, Metal and WebGPU? | Yes, more than 99.8% of the points differ by at most one step of 255 |
 | [`scripts`](scripts) | Can a script be changed as text and as nodes without losing anything, and act the same as bytecode and as native code? | Yes to both |
 
 ## Storage
@@ -24,11 +24,9 @@ The overloads for up to four components are written out one by one, because Temp
 
 ## Shaders
 
-`source/` is a compiler for the part of Alpine's language that graphics cards can run. It writes WGSL for browsers, SPIR-V for Vulkan and the language of Metal, and uses no other tool for that.
+This one became a part of the engine: the compiler is in [`source/shading`](../source/shading), and its test in [`tests/shaders`](../tests/shaders). It writes WGSL for browsers, SPIR-V for Vulkan and the language of Metal, and uses no other tool for that.
 
-`samples/snow.ridge` is what a game would contain, and `forward.ridge` and `library.ridge` what the engine adds. `samples/everything.ridge` uses the rest of the language.
-
-`python3 test.py <path of tempra>` compiles both, draws them with WebGPU in Chromium and with Vulkan, and compares the pictures. A workflow draws them with Metal on a Mac, from the files in `compiled/`.
+`python3 test.py <path of tempra>` compiles two shaders, draws them with WebGPU in Chromium and with Vulkan, and compares the pictures. A workflow draws them with Metal on a Mac, from the files in `compiled/`.
 
 ## Scripts
 

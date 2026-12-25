@@ -1,0 +1,98 @@
+/// Turns the text of a shader into what each graphics system wants.
+
+import shading.check;
+import shading.program;
+import shading.syntax;
+
+/// One file of a shader. The name is for messages.
+public ref struct File
+{
+    public str name;
+    public str text;
+}
+
+/// Checks the files together, of which one has the pass and one the material. The functions of the
+/// engine, such as `noise`, are always there.
+public syntax.Error!program.Program compile([]File files)
+{
+    var List<syntax.Node> trees = [];
+    trees.add(try syntax.read("library.ridge", embed("shading/library.ridge").asText()));
+    for (file in files)
+    {
+        trees.add(try syntax.read(file.name, file.text));
+    }
+    return try check.check(trees);
+}
+
+/// The bytes of a block with the values that the shader gives itself.
+public List<uint8> firstValues(program.Block block)
+{
+    var List<uint8> bytes = [];
+    for (_ in 0..block.size)
+    {
+        bytes.add(0);
+    }
+    for (i, field in block.fields)
+    {
+        if (field.value == null)
+        {
+            continue;
+        }
+        var List<float32> numbers = [];
+        addNumbers(var numbers, field.value);
+        for (k, number in numbers)
+        {
+            val bits = if (field.form == .Int) bitCast<uint32>(cast<int32>(number)) else bitCast<uint32>(number);
+            for (part in 0..4)
+            {
+                bytes[block.offsets[i] + k * 4 + cast<usize>(part)] = truncate<uint8>(bits >> cast<uint32>(part * 8));
+            }
+        }
+    }
+    return bytes;
+}
+
+/// The numbers of a fixed value.
+public void addNumbers(var List<float32> numbers, program.Value value)
+{
+    switch (value.what)
+    {
+        .Number(number) => numbers.add(number),
+        .Whole(number) => numbers.add(cast<float32>(number)),
+        .Negative =>
+        {
+            val first = numbers.length;
+            addNumbers(var numbers, value.parts[0]);
+            for (var each in &var numbers[first..])
+            {
+                each = -each;
+            }
+        }
+        else =>
+        {
+            val first = numbers.length;
+            for (part in value.parts)
+            {
+                addNumbers(var numbers, part);
+            }
+            // One number for a whole vector.
+            while (numbers.length > first && numbers.length - first < program.lengthOf(value.form))
+            {
+                numbers.add(numbers[numbers.length - 1]);
+            }
+        }
+    }
+}
+
+/// A second one of the same block.
+public program.Block copyOf(program.Block block)
+{
+    var result = program.Block { name = block.name.clone(), size = block.size };
+    for (i, field in block.fields)
+    {
+        val value = if (field.value == null) null else field.value.clone();
+        result.fields.add(program.Field { name = field.name.clone(), form = field.form, value = value });
+        result.offsets.add(block.offsets[i]);
+    }
+    return result;
+}
