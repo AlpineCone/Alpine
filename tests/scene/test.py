@@ -3,7 +3,8 @@
 
     test.py <program or folder with the page> <file for the picture> [path of chrome-headless-shell]
 
-Needs Pillow. With `new` instead of a program, the last picture becomes the one to compare with."""
+Needs Pillow. With `new` instead of a program, the picture becomes the one to compare with, and
+with `look`, it is only compared."""
 
 import functools
 import http.server
@@ -54,8 +55,11 @@ def main() -> int:
     if program == "new":
         Image.open(picture).save(WANTED)
         return 0
-    picture.unlink(missing_ok=True)
-    if len(sys.argv) > 3:
+    if program != "look":
+        picture.unlink(missing_ok=True)
+    if program == "look":
+        pass
+    elif len(sys.argv) > 3:
         run_page(pathlib.Path(program), picture, sys.argv[3])
     else:
         subprocess.run([program, str(picture)], timeout=60, check=True)
@@ -67,7 +71,7 @@ def main() -> int:
     found, wanted = Image.open(picture).convert("RGB"), Image.open(WANTED).convert("RGB")
     found.save(picture.with_suffix(".png"))
     if found.size != wanted.size:
-        # Screens with small points have more of them, and small screens make the window smaller.
+        # On a phone, the game always has the whole screen.
         print(f"the picture has {found.size} points instead of {wanted.size}, and is not compared")
         return 0 if found.width >= 200 and len(found.getcolors(1 << 24)) > 1000 else 1
     difference = max(ImageChops.difference(found, wanted).split(), key=lambda part: sum(part.histogram()[9:]))

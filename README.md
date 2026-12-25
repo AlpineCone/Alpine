@@ -6,6 +6,8 @@ A game engine for 2D and 3D, written in [Tempra](https://github.com/AlpineCone/T
 |---|---|
 | `source` | The engine: `app` (window and time), `graphics`, `input`, `sound`, `maths`, and `shading`, the compiler for shaders |
 | `native` | The few parts that cannot be Tempra: Metal, WebGPU, and the way to Vulkan |
+| `android` | The app around a game on Android |
+| `tools` | Makes that app, and the way to Vulkan |
 | `tests/scene` | One moving scene with sound, which runs on every system |
 | `tests/shaders` | Compares what shaders draw on different graphics systems |
 | `experiments` | Programs that answered questions before the engine was built |
@@ -19,6 +21,8 @@ tempra run -O2
 ```
 
 The arrow keys or dragging move the camera, and Space rings a bell. `tempra build -O2 --target web` makes a page of it, which needs a server and a browser with WebGPU.
+
+For Android, `tempra build -O2 --target arm64-android` makes a library, and `tools/android.py` an app out of it. That one needs Google's SDK for Android.
 
 ## How a game uses it
 
