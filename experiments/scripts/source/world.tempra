@@ -1,0 +1,525 @@
+// What scripts run in. Bytecode and native code use the same functions from here, so both do the
+// same with a division by 0, a random number or a text.
+
+import std.math;
+import std.random;
+
+public struct Vector2
+{
+    public float32 x = 0;
+    public float32 y = 0;
+
+    public Vector2 operator +(Vector2 other)
+    {
+        return Vector2 { x = x + other.x, y = y + other.y };
+    }
+
+    public Vector2 operator -(Vector2 other)
+    {
+        return Vector2 { x = x - other.x, y = y - other.y };
+    }
+
+    public Vector2 operator *(float32 factor)
+    {
+        return Vector2 { x = x * factor, y = y * factor };
+    }
+}
+
+/// A mistake while a script runs. It stops the object, and never the game.
+public enum Mistake
+{
+    At(uint32 line, string message),
+}
+
+public enum Argument
+{
+    Int(int32 value),
+    Float(float32 value),
+    Bool(bool value),
+    Text(string value),
+    Vector2(Vector2 value),
+}
+
+public struct Event
+{
+    public string name;
+    public List<Argument> arguments = [];
+}
+
+public struct Input
+{
+    public string name;
+    public float32 value;
+}
+
+public struct World
+{
+    public random.Random dice = random.Random(1);
+    public float32 step = 0;
+    public float64 time = 0;
+    public List<Input> inputs = [];
+    public List<Event> events = [];
+    public string output = "";
+    public uint32 depth = 0; ///< How many functions wait for one that they call.
+
+    public float32 axis(str name)
+    {
+        for (input in inputs)
+        {
+            if (input.name == name)
+            {
+                return input.value;
+            }
+        }
+        return 0;
+    }
+
+    public float32 randomBetween(float32 lowest, float32 highest) var
+    {
+        return lowest + (highest - lowest) * cast<float32>(dice.fraction());
+    }
+
+    public void show(str text) var
+    {
+        output.append(text);
+        output.append("\n");
+    }
+
+    public void send(str name, own List<Argument> arguments) var
+    {
+        output.append("({name})\n");
+        events.add(Event { name = string(name), arguments = arguments });
+    }
+
+    /// Before each call of a function of a script.
+    public Mistake!void enter(uint32 line) var
+    {
+        if (depth == mostCalls)
+        {
+            depth = 0;
+            fail .At(line, "functions call each other without an end");
+        }
+        depth += 1;
+    }
+
+    public void leave() var
+    {
+        depth -= 1;
+    }
+}
+
+uint32 mostCalls = 200;
+int32 mostEvents = 1000; ///< in one frame
+
+public Mistake!int32 divide(int32 a, int32 b, uint32 line)
+{
+    if (b == 0)
+    {
+        fail .At(line, "cannot divide by 0");
+    }
+    return if (b == -1) 0 -% a else a / b;
+}
+
+public Mistake!int32 rest(int32 a, int32 b, uint32 line)
+{
+    if (b == 0)
+    {
+        fail .At(line, "cannot divide by 0");
+    }
+    return if (b == -1) 0 else a % b;
+}
+
+public Mistake!usize placeIn(int32 index, usize length, uint32 line)
+{
+    if (index < 0 || cast<usize>(index) >= length)
+    {
+        fail .At(line, "there is no item {index} in a list with {length} items");
+    }
+    return cast<usize>(index);
+}
+
+/// Cuts off the fraction. What is too large becomes the largest number.
+public int32 whole(float32 number)
+{
+    return if (number >= 2147483648.0) 2147483647
+        else if (number <= -2147483648.0) -2147483648
+        else if (number != number) 0
+        else cast<int32>(number);
+}
+
+public float32 smaller(float32 a, float32 b)
+{
+    return if (a < b) a else b;
+}
+
+public float32 larger(float32 a, float32 b)
+{
+    return if (a > b) a else b;
+}
+
+public Vector2 negative(Vector2 vector)
+{
+    return Vector2 { x = -vector.x, y = -vector.y };
+}
+
+/// Where a loop ends that counts up, if at all.
+public int32 endOf(int32 first, int32 end)
+{
+    return max(first, end);
+}
+
+public float32 lengthOf(Vector2 vector)
+{
+    return math.sqrt(vector.x * vector.x + vector.y * vector.y);
+}
+
+public void writeInt(var string text, int32 value)
+{
+    text.append("{value}");
+}
+
+public void writeFloat(var string text, float32 value)
+{
+    text.append("{value}");
+}
+
+public void writeBool(var string text, bool value)
+{
+    text.append(if (value) "true" else "false");
+}
+
+public void writeVector(var string text, Vector2 value)
+{
+    text.append("({value.x}, {value.y})");
+}
+
+// ----------------------------------------------------------------- registers
+
+/// What a handler keeps while it waits. Every number, bool and vector is a word of 64 bits.
+public struct Registers
+{
+    public List<uint64> words = [];
+    public List<string> texts = [];
+    public List<List<uint64>> wordLists = [];
+    public List<List<string>> textLists = [];
+
+    /// Makes room for this many. What was there before may still be in them.
+    public void need([4]usize sizes) var
+    {
+        while (words.length < sizes[0])
+        {
+            words.add(0);
+        }
+        while (texts.length < sizes[1])
+        {
+            texts.add("");
+        }
+        while (wordLists.length < sizes[2])
+        {
+            wordLists.add([]);
+        }
+        while (textLists.length < sizes[3])
+        {
+            textLists.add([]);
+        }
+    }
+}
+
+public void copyWords(var List<uint64> to, []uint64 from)
+{
+    to.clear();
+    to.reserve(from.length);
+    for (each in from)
+    {
+        to.add(each);
+    }
+}
+
+/// A copy of a list of numbers or vectors.
+public List<T> copyOfList<T : Copyable>(List<T> from)
+{
+    var List<T> result = [];
+    result.reserve(from.length);
+    for (each in from)
+    {
+        result.add(each);
+    }
+    return result;
+}
+
+public List<string> copyOfTexts(List<string> from)
+{
+    var List<string> result = [];
+    copyTexts(var result, from.view());
+    return result;
+}
+
+public void copyTexts(var List<string> to, []string from)
+{
+    to.clear();
+    to.reserve(from.length);
+    for (each in from)
+    {
+        to.add(each.clone());
+    }
+}
+
+public uint64 wordOfInt(int32 value)
+{
+    return cast<uint64>(bitCast<uint32>(value));
+}
+
+public uint64 wordOfFloat(float32 value)
+{
+    return cast<uint64>(bitCast<uint32>(value));
+}
+
+public uint64 wordOfBool(bool value)
+{
+    return if (value) 1 else 0;
+}
+
+public uint64 wordOfVector(Vector2 value)
+{
+    return wordOfFloat(value.y) << 32 | wordOfFloat(value.x);
+}
+
+public int32 intOf(uint64 word)
+{
+    return bitCast<int32>(truncate<uint32>(word));
+}
+
+public float32 floatOf(uint64 word)
+{
+    return bitCast<float32>(truncate<uint32>(word));
+}
+
+public Vector2 vectorOf(uint64 word)
+{
+    return Vector2 { x = floatOf(word), y = bitCast<float32>(truncate<uint32>(word >> 32)) };
+}
+
+/// The value of an argument that is not a text.
+public uint64 wordIn(Argument argument)
+{
+    return switch (argument)
+    {
+        .Int(value) => wordOfInt(value),
+        .Float(value) => wordOfFloat(value),
+        .Bool(value) => wordOfBool(value),
+        .Vector2(value) => wordOfVector(value),
+        .Text(_) => panic("an event does not fit its handler"),
+    };
+}
+
+public string textIn(Argument argument)
+{
+    return switch (argument)
+    {
+        .Text(value) => value.clone(),
+        else => panic("an event does not fit its handler"),
+    };
+}
+
+// ------------------------------------------------------------------- objects
+
+public enum Outcome
+{
+    Done,
+    Sleep(float32 seconds),
+    NextFrame,
+}
+
+public struct HandlerInfo
+{
+    public string name;
+    public bool restarts; ///< Whether a new call stops one that still waits.
+}
+
+/// One object with its script. A handler that waits keeps its place under the number of its task.
+public interface Script
+{
+    []HandlerInfo handlers();
+    Mistake!Outcome begin(var World world, uint32 task, usize handler, []Argument arguments) var;
+    Mistake!Outcome resume(var World world, uint32 task) var;
+    void drop(uint32 task) var;
+    /// All fields with their values, to compare them.
+    string fields();
+
+    /// The number of the handler that waits, or null if a new version of the script ended it.
+    ?usize handlerOf(uint32 task)
+    {
+        return null;
+    }
+}
+
+struct Task
+{
+    uint32 number;
+    usize handler;
+    ?float64 time; ///< When it goes on. Null for the next frame.
+}
+
+struct Thing
+{
+    own *Script script;
+    List<Task> tasks = [];
+    bool hasStarted = false;
+    bool isStopped = false;
+}
+
+/// Runs the scripts of all objects, frame by frame.
+public struct Game
+{
+    public World world = World {};
+    List<Thing> things = [];
+    uint32 nextTask = 1;
+
+    public void add(own *Script script) var
+    {
+        things.add(Thing { script = script });
+    }
+
+    public *var Script script(usize index) var
+    {
+        return things[index].script;
+    }
+
+    public void frame(float32 step, []Event events) var
+    {
+        world.step = step;
+        world.time += step;
+        for (i in 0..things.length)
+        {
+            if (!things[i].hasStarted)
+            {
+                things[i].hasStarted = true;
+                call(i, "start", []);
+            }
+            goOn(i);
+            call(i, "update", []);
+        }
+        for (event in events)
+        {
+            for (i in 0..things.length)
+            {
+                call(i, event.name, event.arguments);
+            }
+        }
+        // Handlers can send more events. Those of the last round come in the next frame.
+        var count = 0;
+        for (_ in 0..4)
+        {
+            for (event in exchange(var world.events, []))
+            {
+                count += 1;
+                if (count > mostEvents)
+                {
+                    continue; // They cause each other without an end.
+                }
+                for (i in 0..things.length)
+                {
+                    call(i, event.name, event.arguments);
+                }
+            }
+        }
+    }
+
+    /// After a script was replaced by a new version of it.
+    public void afterReload(usize index) var
+    {
+        for (task in exchange(var things[index].tasks, []))
+        {
+            val handler = things[index].script.handlerOf(task.number) ?? continue;
+            things[index].tasks.add(Task { number = task.number, handler = handler, time = task.time });
+        }
+        things[index].isStopped = false; // The mistake may be gone.
+    }
+
+    /// Everything that can be seen of the scripts.
+    public string state()
+    {
+        var text = world.output.clone();
+        for (thing in things)
+        {
+            text.append(string("{thing.script.fields()} waiting: {thing.tasks.length}\n"));
+        }
+        return text;
+    }
+
+    void call(usize index, str event, []Argument arguments) var
+    {
+        for (i in 0..things[index].script.handlers().length)
+        {
+            if (things[index].isStopped || things[index].script.handlers()[i].name != event)
+            {
+                continue;
+            }
+            if (things[index].script.handlers()[i].restarts)
+            {
+                while (true)
+                {
+                    val old = things[index].tasks.findWhere((task) => task.handler == i) ?? break;
+                    val number = things[index].tasks.removeAt(old).number;
+                    things[index].script.drop(number);
+                }
+            }
+            val number = nextTask;
+            nextTask += 1;
+            val outcome = things[index].script.begin(var world, number, i, arguments) catch (mistake)
+            {
+                stop(index, mistake);
+                return;
+            };
+            wait(index, number, i, outcome);
+        }
+    }
+
+    /// Lets everything go on whose time has come, in the order in which it began to wait.
+    void goOn(usize index) var
+    {
+        val due = exchange(var things[index].tasks, []);
+        for (task in due)
+        {
+            if (things[index].isStopped)
+            {
+                return;
+            }
+            val time = task.time;
+            if (time != null && time > world.time)
+            {
+                things[index].tasks.add(Task { number = task.number, handler = task.handler, time = time });
+                continue;
+            }
+            val outcome = things[index].script.resume(var world, task.number) catch (mistake)
+            {
+                stop(index, mistake);
+                return;
+            };
+            wait(index, task.number, task.handler, outcome);
+        }
+    }
+
+    void wait(usize index, uint32 number, usize handler, Outcome outcome) var
+    {
+        switch (outcome)
+        {
+            .Done =>
+            {
+            }
+            .Sleep(seconds) => things[index].tasks.add(Task { number = number, handler = handler, time = world.time + seconds }),
+            .NextFrame => things[index].tasks.add(Task { number = number, handler = handler, time = null }),
+        }
+    }
+
+    void stop(usize index, Mistake mistake) var
+    {
+        things[index].isStopped = true;
+        things[index].tasks.clear();
+        world.depth = 0;
+        switch (mistake)
+        {
+            .At(line, message) => world.show("line {line}: {message}"),
+        }
+    }
+}

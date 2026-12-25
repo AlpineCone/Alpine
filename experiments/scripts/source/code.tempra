@@ -1,0 +1,1001 @@
+// Turns a checked script into bytecode: short instructions that work on numbered registers.
+
+import program;
+import world;
+
+/// Every number, bool and vector takes one word of 64 bits. Texts, lists of words and lists of
+/// texts have registers of their own.
+public enum Bank
+{
+    Words,
+    Texts,
+    WordLists,
+    TextLists,
+}
+
+public Bank bankOf(program.Form form)
+{
+    return if (form.kind == .Text) (if (form.isList) Bank.TextLists else Bank.Texts) else if (form.isList) Bank.WordLists else Bank.Words;
+}
+
+/// `a`, `b` and `c` are registers of words where nothing else is said.
+public enum Op : uint8
+{
+    Move, // a = b
+    GetField, // a = field b
+    SetField, // field a = b
+    GetStep,
+    AddInt, // a = b + c, and so on.
+    SubtractInt,
+    MultiplyInt,
+    DivideInt,
+    RestInt,
+    NegativeInt,
+    AddFloat,
+    SubtractFloat,
+    MultiplyFloat,
+    DivideFloat,
+    NegativeFloat,
+    AddVector,
+    SubtractVector,
+    MultiplyVector,
+    NegativeVector,
+    Not,
+    EqualWord,
+    LessInt,
+    LessOrEqualInt,
+    EqualFloat,
+    LessFloat,
+    LessOrEqualFloat,
+    EqualVector,
+    EqualText, // b and c are texts.
+    ToFloat,
+    Whole,
+    GetX,
+    GetY,
+    SetX, // a.x = b
+    SetY,
+    MakeVector,
+    MinInt,
+    MaxInt,
+    MinFloat,
+    MaxFloat,
+    Abs,
+    Floor,
+    Sqrt,
+    Sin,
+    Cos,
+    Length,
+    Random,
+    Axis, // b is a text.
+    Pressed, // b is a text.
+    Jump, // to instruction c
+    JumpIfTrue, // a decides
+    JumpIfFalse,
+    JumpUnlessLess, // Unless a < b, both whole numbers.
+    CountUp, // a += 1, and to c if it is less than b.
+    MoveText, // a and b are texts, as in what follows.
+    ClearText,
+    AppendText,
+    AppendInt, // b is a word, as in what follows.
+    AppendFloat,
+    AppendBool,
+    AppendVector,
+    MoveWords, // a and b are lists of words.
+    ClearWords,
+    AddWord, // a is the list.
+    GetWord, // b is the list, and c the index.
+    SetWord, // a is the list, b the index and c the value.
+    RemoveWord, // a is the list, and b the index.
+    CountWords,
+    MoveTexts,
+    ClearTexts,
+    AddText,
+    GetText,
+    RemoveText,
+    SetText,
+    CountTexts,
+    Call, // Function a. Its words begin at b, and its texts at c. The result goes there as well.
+    Return,
+    Print,
+    Send, // Event a. The arguments are as for a call.
+    Sleep, // for a seconds
+    NextFrame,
+}
+
+public struct Instruction
+{
+    public Op op;
+    public uint16 a = 0;
+    public uint16 b = 0;
+    public uint16 c = 0;
+}
+
+/// Where a text or a list is: a field, a constant, or otherwise a register.
+public uint16 fieldBit = 0x8000;
+public uint16 constantBit = 0x4000;
+
+public struct Code
+{
+    public List<Instruction> instructions = [];
+    public List<uint32> lines = [];
+    public usize argumentWords = 0;
+    public List<uint64> constants = []; ///< They are in the registers behind the arguments.
+    public List<string> texts = []; ///< Constants.
+    public [4]usize sizes = [0, 0, 0, 0]; ///< How many registers it needs of each bank.
+    public string print = ""; ///< The same if the code is, up to the numbers of fields and functions.
+}
+
+public struct Field
+{
+    public string name;
+    public program.Form form;
+    public usize index; ///< In its bank.
+}
+
+/// A script as bytecode.
+public struct Script
+{
+    public string name;
+    public List<Field> fields = [];
+    public List<program.Function> functions = []; ///< Without their bodies.
+    public List<program.Event> events = [];
+    public List<Code> codes = []; ///< For each function, and at the end one that sets the fields.
+}
+
+public Script compile(program.Object object)
+{
+    var result = Script { name = object.name.clone() };
+    var [4]usize counts = [0, 0, 0, 0];
+    for (field in object.fields)
+    {
+        val bank = cast<usize>(bankOf(field.form));
+        result.fields.add(Field { name = field.name.clone(), form = field.form, index = counts[bank] });
+        counts[bank] += 1;
+    }
+    for (event in object.events)
+    {
+        var copy = program.Event { name = event.name.clone() };
+        for (form in event.forms)
+        {
+            copy.forms.add(form);
+        }
+        result.events.add(copy);
+    }
+    for (function in object.functions)
+    {
+        var writer = Writer { object = &object, script = &result, locals = function.locals.view() };
+        writer.function(function);
+        val made = writer.code;
+        result.codes.add(made);
+    }
+    var starts = Writer { object = &object, script = &result, locals = [] };
+    starts.starts();
+    val last = starts.code;
+    result.codes.add(last);
+    for (function in object.functions)
+    {
+        var copy = program.Function
+        {
+            name = function.name.clone(),
+            line = function.line,
+            isHandler = function.isHandler,
+            restarts = function.restarts,
+            result = function.result,
+            parameterCount = function.parameterCount,
+        };
+        for (local in function.locals)
+        {
+            copy.locals.add(program.Local { name = local.name.clone(), form = local.form, canChange = false });
+        }
+        result.functions.add(copy);
+    }
+    return result;
+}
+
+/// Whether a function is called in it, which could change fields.
+public bool hasCall(program.Value value)
+{
+    return switch (value.what)
+    {
+        .Call(_) => true,
+        else => value.parts.any((part) => hasCall(part)),
+    };
+}
+
+struct Loop
+{
+    usize start;
+    List<usize> breaks = []; ///< Jumps that still need their target.
+    List<usize> continues = [];
+}
+
+ref struct Writer
+{
+    *program.Object object;
+    *Script script;
+    []program.Local locals;
+    Code code = Code {};
+    [4]uint16 next = [0, 0, 0, 0]; ///< The first free register of each bank.
+    List<uint16> places = []; ///< The register of each local.
+    List<Loop> loops = [];
+    uint32 line = 0;
+
+    // -------------------------------------------------------------- functions
+
+    void function(program.Function function) var
+    {
+        for (_ in locals)
+        {
+            places.add(0);
+        }
+        for (i in 0..function.parameterCount)
+        {
+            places[i] = take(bankOf(locals[i].form));
+        }
+        code.argumentWords = next[0];
+        code.print = function.source.clone();
+        gather(function.body);
+        next[0] += cast<uint16>(code.constants.length);
+        code.sizes[0] = max(code.sizes[0], max(cast<usize>(next[0]), 1)); // Never none, so there is a first one.
+        block(function.body);
+        line = function.line;
+        emit(.Return);
+        if (function.result.kind != .Nothing)
+        {
+            val bank = cast<usize>(bankOf(function.result));
+            code.sizes[bank] = max(code.sizes[bank], 1);
+        }
+    }
+
+    /// The code that gives all fields their first values.
+    void starts() var
+    {
+        for (field in object.fields)
+        {
+            constantsIn(field.start);
+        }
+        next[0] += cast<uint16>(code.constants.length);
+        code.sizes[0] = cast<usize>(next[0]);
+        for (i, field in object.fields)
+        {
+            val before = next;
+            line = field.start.line;
+            setField(i, field.start);
+            next = before;
+        }
+        emit(.Return);
+    }
+
+    uint16 take(Bank bank, uint16 count = 1) var
+    {
+        val index = cast<usize>(bank);
+        val result = next[index];
+        next[index] += count;
+        code.sizes[index] = max(code.sizes[index], cast<usize>(next[index]));
+        return result;
+    }
+
+    void emit(Op op, uint16 a = 0, uint16 b = 0, uint16 c = 0) var
+    {
+        code.instructions.add(Instruction { op = op, a = a, b = b, c = c });
+        code.lines.add(line);
+    }
+
+    /// The number of the next instruction, which something jumps to.
+    uint16 here()
+    {
+        return cast<uint16>(code.instructions.length);
+    }
+
+    usize jump(Op op, uint16 a = 0, uint16 b = 0) var
+    {
+        emit(op, a, b);
+        return code.instructions.length - 1;
+    }
+
+    void land(usize jump_) var
+    {
+        code.instructions[jump_].c = here();
+    }
+
+    // -------------------------------------------------------------- constants
+
+    void gather(List<program.Step> steps) var
+    {
+        for (step in steps)
+        {
+            switch (step)
+            {
+                .Declare(_, value) => constantsIn(value),
+                .Do(value) => constantsIn(value),
+                .Print(value) => constantsIn(value),
+                .Wait(value) => constantsIn(value),
+                .WaitUntil(value) => constantsIn(value),
+                .Assign(first, second) => constantsInBoth(first, second),
+                .Add(first, second) => constantsInBoth(first, second),
+                .Remove(first, second) => constantsInBoth(first, second),
+                .If(condition, then, otherwise) =>
+                {
+                    constantsIn(condition);
+                    gather(then);
+                    gather(otherwise);
+                }
+                .While(condition, body) =>
+                {
+                    constantsIn(condition);
+                    gather(body);
+                }
+                .Range(_, first, end, body) =>
+                {
+                    constantsIn(first);
+                    constantsIn(end);
+                    gather(body);
+                }
+                .Send(event, arguments) =>
+                {
+                    code.print.append(object.events[event].name);
+                    for (each in arguments)
+                    {
+                        constantsIn(each);
+                    }
+                }
+                .Return(value) =>
+                {
+                    if (value != null)
+                    {
+                        constantsIn(value);
+                    }
+                }
+                .Break, .Continue =>
+                {
+                }
+            }
+        }
+    }
+
+    void constantsInBoth(program.Value first, program.Value second) var
+    {
+        constantsIn(first);
+        constantsIn(second);
+    }
+
+    void constantsIn(program.Value value) var
+    {
+        switch (value.what)
+        {
+            .Int(_), .Float(_), .Truth(_) => addConstant(wordOf(value)),
+            .Field(index) => code.print.append(string(" {object.fields[index].name}:{printOf(object.fields[index].form)}")),
+            .Call(index) =>
+            {
+                val called = &object.functions[index];
+                code.print.append(string(" {called.name}:{printOf(called.result)}"));
+                for (i in 0..called.parameterCount)
+                {
+                    code.print.append(string(",{printOf(called.locals[i].form)}"));
+                }
+            }
+            else =>
+            {
+            }
+        }
+        for (part in value.parts)
+        {
+            constantsIn(part);
+        }
+    }
+
+    int32 printOf(program.Form form)
+    {
+        return cast<int32>(form.kind) * 2 + (if (form.isList) 1 else 0);
+    }
+
+    void addConstant(uint64 word) var
+    {
+        if (!code.constants.contains(word))
+        {
+            code.constants.add(word);
+        }
+    }
+
+    uint64 wordOf(program.Value value)
+    {
+        return switch (value.what)
+        {
+            .Int(number) => world.wordOfInt(number),
+            .Float(number) => world.wordOfFloat(number),
+            .Truth(isTrue) => if (isTrue) 1 else 0,
+            else => 0,
+        };
+    }
+
+    // ------------------------------------------------------------- statements
+
+    void block(List<program.Step> steps) var
+    {
+        val before = next;
+        for (step in steps)
+        {
+            switch (step)
+            {
+                // The local stays, and everything else that the statement needed goes.
+                .Declare(_, _) => statement(step),
+                else =>
+                {
+                    val inside = next;
+                    statement(step);
+                    next = inside;
+                }
+            }
+        }
+        next = before;
+    }
+
+    void statement(program.Step step) var
+    {
+        switch (step)
+        {
+            .Declare(local, value) =>
+            {
+                line = value.line;
+                val bank = bankOf(value.form);
+                val place = take(bank);
+                val after = next;
+                into(bank, value, place);
+                next = after;
+                places[local] = place;
+            }
+            .Assign(place, value) =>
+            {
+                line = value.line;
+                assign(place, value);
+            }
+            .Do(called) => _ = call(called),
+            .If(condition, then, otherwise) =>
+            {
+                val skip = unless(condition);
+                block(then);
+                if (otherwise.isEmpty)
+                {
+                    land(skip);
+                }
+                else
+                {
+                    val end = jump(.Jump);
+                    land(skip);
+                    block(otherwise);
+                    land(end);
+                }
+            }
+            .While(condition, body) =>
+            {
+                loops.add(Loop { start = code.instructions.length });
+                val end = unless(condition);
+                block(body);
+                emit(.Jump, 0, 0, cast<uint16>(loops[loops.length - 1].start));
+                land(end);
+                endLoop();
+            }
+            .Range(local, first, end, body) =>
+            {
+                val counter = take(.Words);
+                into(.Words, first, counter);
+                val last = take(.Words);
+                into(.Words, end, last);
+                places[local] = counter;
+                loops.add(Loop { start = code.instructions.length });
+                val skip = jump(.JumpUnlessLess, counter, last);
+                val start = here();
+                block(body);
+                for (each in exchange(var loops[loops.length - 1].continues, []))
+                {
+                    land(each);
+                }
+                emit(.CountUp, counter, last, start);
+                land(skip);
+                endLoop();
+            }
+            .Add(list, item) =>
+            {
+                line = item.line;
+                if (bankOf(list.form) == .TextLists)
+                {
+                    val given = text(item);
+                    emit(.AddText, placeOf(list), given);
+                }
+                else
+                {
+                    val given = word(item);
+                    emit(.AddWord, placeOf(list), given);
+                }
+            }
+            .Remove(list, index) =>
+            {
+                line = index.line;
+                val given = word(index);
+                line = index.line;
+                emit(if (bankOf(list.form) == .TextLists) Op.RemoveText else Op.RemoveWord, placeOf(list), given);
+            }
+            .Print(value) =>
+            {
+                line = value.line;
+                emit(.Print, text(value));
+            }
+            .Send(event, arguments) =>
+            {
+                [2]uint16 first = arrange(arguments);
+                emit(.Send, cast<uint16>(event), first[0], first[1]);
+            }
+            .Wait(seconds) => emit(.Sleep, word(seconds)),
+            .WaitUntil(condition) =>
+            {
+                val start = here();
+                val end = jump(.JumpIfTrue, word(condition));
+                emit(.NextFrame);
+                emit(.Jump, 0, 0, start);
+                land(end);
+            }
+            .Return(value) =>
+            {
+                if (value != null)
+                {
+                    into(bankOf(value.form), value, null);
+                }
+                emit(.Return);
+            }
+            .Break =>
+            {
+                val end = jump(.Jump);
+                loops[loops.length - 1].breaks.add(end);
+            }
+            .Continue =>
+            {
+                val end = jump(.Jump);
+                loops[loops.length - 1].continues.add(end);
+            }
+        }
+    }
+
+    void endLoop() var
+    {
+        val loop = loops.removeLast() ?? panic("there is no loop");
+        for (each in loop.breaks)
+        {
+            land(each);
+        }
+        for (each in loop.continues)
+        {
+            code.instructions[each].c = cast<uint16>(loop.start);
+        }
+    }
+
+    /// A jump that is taken if the condition is false.
+    usize unless(program.Value condition) var
+    {
+        val before = next;
+        var usize result = 0;
+        if (condition.what == .Both(.Less) && condition.parts[0].form.kind == .Int)
+        {
+            val left = word(condition.parts[0]);
+            val right = word(condition.parts[1]);
+            result = jump(.JumpUnlessLess, left, right);
+        }
+        else
+        {
+            result = jump(.JumpIfFalse, word(condition));
+        }
+        next = before;
+        return result;
+    }
+
+    void assign(program.Value place_, program.Value value) var
+    {
+        val bank = bankOf(value.form);
+        switch (place_.what)
+        {
+            .Local(index) =>
+            {
+                if (bank == .Words && endsWithOneWrite(value))
+                {
+                    into(bank, value, places[index]);
+                }
+                else
+                {
+                    move(bank, places[index], any(bank, value));
+                }
+            }
+            .Field(index) => setField(index, value),
+            .Letter(isY) =>
+            {
+                val op = if (isY) Op.SetY else Op.SetX;
+                val whole = &place_.parts[0];
+                switch (whole.what)
+                {
+                    .Local(index) =>
+                    {
+                        val given = word(value);
+                        emit(op, places[index], given);
+                    }
+                    .Field(index) =>
+                    {
+                        val given = word(value);
+                        val vector = take(.Words);
+                        emit(.GetField, vector, cast<uint16>(script.fields[index].index));
+                        emit(op, vector, given);
+                        emit(.SetField, cast<uint16>(script.fields[index].index), vector);
+                    }
+                    else =>
+                    {
+                        val index = word(whole.parts[1]);
+                        val given = word(value);
+                        line = value.line;
+                        val vector = take(.Words);
+                        emit(.GetWord, vector, placeOf(whole.parts[0]), index);
+                        emit(op, vector, given);
+                        emit(.SetWord, placeOf(whole.parts[0]), index, vector);
+                    }
+                }
+            }
+            else =>
+            {
+                val index = word(place_.parts[1]);
+                if (bank == .Texts)
+                {
+                    val given = text(value);
+                    line = value.line;
+                    emit(.SetText, placeOf(place_.parts[0]), index, given);
+                }
+                else
+                {
+                    val given = word(value);
+                    line = value.line;
+                    emit(.SetWord, placeOf(place_.parts[0]), index, given);
+                }
+            }
+        }
+    }
+
+    void setField(usize index, program.Value value) var
+    {
+        val bank = bankOf(value.form);
+        val field = cast<uint16>(script.fields[index].index);
+        if (bank == .Words)
+        {
+            emit(.SetField, field, word(value));
+        }
+        else
+        {
+            val given = any(bank, value);
+            move(bank, field | fieldBit, given);
+        }
+    }
+
+    /// Whether its register is only written when everything has been read.
+    bool endsWithOneWrite(program.Value value)
+    {
+        return switch (value.what)
+        {
+            .Both(operation) => operation != .And && operation != .Or,
+            .Builtin(_), .ToFloat, .Negative, .Not, .Vector, .Letter(_), .Field(_), .Item, .Count => true,
+            else => false,
+        };
+    }
+
+    void move(Bank bank, uint16 to, uint16 from) var
+    {
+        if (to != from)
+        {
+            emit(switch (bank)
+            {
+                .Words => Op.Move,
+                .Texts => Op.MoveText,
+                .WordLists => Op.MoveWords,
+                .TextLists => Op.MoveTexts,
+            }, to, from);
+        }
+    }
+
+    // ----------------------------------------------------------------- values
+
+    /// Puts the value into a register. Without one it is the first, for the result.
+    void into(Bank bank, program.Value value, ?uint16 register) var
+    {
+        if (register == null)
+        {
+            // Parameters may be there, which the value could still need.
+            move(bank, 0, any(bank, value));
+            return;
+        }
+        switch (bank)
+        {
+            .Words => move(bank, register, word(value, register)),
+            .Texts => move(bank, register, text(value, register)),
+            else => move(bank, register, listInto(value, register)),
+        }
+    }
+
+    uint16 any(Bank bank, program.Value value) var
+    {
+        return switch (bank)
+        {
+            .Words => word(value),
+            .Texts => text(value),
+            else => listInto(value),
+        };
+    }
+
+    /// Where a list is that has a name.
+    uint16 placeOf(program.Value value)
+    {
+        return switch (value.what)
+        {
+            .Local(index) => places[index],
+            .Field(index) => cast<uint16>(script.fields[index].index) | fieldBit,
+            else => panic("this list has no name"),
+        };
+    }
+
+    uint16 listInto(program.Value value, ?uint16 wanted = null) var
+    {
+        switch (value.what)
+        {
+            .List =>
+            {
+                val isText = value.form.kind == .Text;
+                val target = wanted ?? take(bankOf(value.form));
+                emit(if (isText) Op.ClearTexts else Op.ClearWords, target);
+                for (part in value.parts)
+                {
+                    val before = next;
+                    if (isText)
+                    {
+                        emit(.AddText, target, text(part));
+                    }
+                    else
+                    {
+                        emit(.AddWord, target, word(part));
+                    }
+                    next = before;
+                }
+                return target;
+            }
+            else => return placeOf(value),
+        }
+    }
+
+    uint16 text(program.Value value, ?uint16 wanted = null) var
+    {
+        switch (value.what)
+        {
+            .Text =>
+            {
+                val known = code.texts.findWhere((each) => each == value.text);
+                if (known == null)
+                {
+                    code.texts.add(value.text.clone());
+                }
+                return cast<uint16>(known ?? code.texts.length - 1) | constantBit;
+            }
+            .Local(_), .Field(_) => return placeOf(value),
+            .Choice => return choice(.Texts, value, wanted),
+            .Call(_) => return call(value),
+            .Item =>
+            {
+                val index = word(value.parts[1]);
+                val target = wanted ?? take(.Texts);
+                line = value.line;
+                emit(.GetText, target, placeOf(value.parts[0]), index);
+                return target;
+            }
+            .Format =>
+            {
+                val target = wanted ?? take(.Texts);
+                emit(.ClearText, target);
+                for (part in value.parts)
+                {
+                    val before = next;
+                    if (part.what == .Text && part.text.isEmpty)
+                    {
+                        continue;
+                    }
+                    if (part.form.kind == .Text)
+                    {
+                        emit(.AppendText, target, text(part));
+                    }
+                    else
+                    {
+                        val given = word(part);
+                        emit(switch (part.form.kind)
+                        {
+                            .Int => Op.AppendInt,
+                            .Float => Op.AppendFloat,
+                            .Bool => Op.AppendBool,
+                            else => Op.AppendVector,
+                        }, target, given);
+                    }
+                    next = before;
+                }
+                return target;
+            }
+            else => panic("this is not a text"),
+        }
+    }
+
+    uint16 choice(Bank bank, program.Value value, ?uint16 wanted) var
+    {
+        val target = wanted ?? take(bank);
+        val other = unless(value.parts[0]);
+        into(bank, value.parts[1], target);
+        val end = jump(.Jump);
+        land(other);
+        into(bank, value.parts[2], target);
+        land(end);
+        return target;
+    }
+
+    /// Puts arguments next to each other, and returns the first registers.
+    [2]uint16 arrange(List<program.Value> arguments) var
+    {
+        var [2]uint16 counts = [0, 0];
+        for (each in arguments)
+        {
+            counts[cast<usize>(bankOf(each.form))] += 1;
+        }
+        // A result needs a place as well.
+        [2]uint16 first = [take(.Words, max(counts[0], 1)), take(.Texts, max(counts[1], 1))];
+        var at = first;
+        for (each in arguments)
+        {
+            val bank = bankOf(each.form);
+            val index = cast<usize>(bank);
+            val before = next;
+            into(bank, each, at[index]);
+            next = before;
+            at[index] += 1;
+        }
+        return first;
+    }
+
+    uint16 call(program.Value value) var
+    {
+        val index = switch (value.what)
+        {
+            .Call(called) => called,
+            else => panic("this is no call"),
+        };
+        [2]uint16 first = arrange(value.parts);
+        line = value.line;
+        emit(.Call, cast<uint16>(index), first[0], first[1]);
+        return if (value.form.kind == .Text) first[1] else first[0];
+    }
+
+    uint16 word(program.Value value, ?uint16 wanted = null) var
+    {
+        switch (value.what)
+        {
+            .Int(_), .Float(_), .Truth(_) =>
+            {
+                val place_ = code.constants.findWhere((each) => each == wordOf(value)) ?? panic("the constant was not gathered");
+                return cast<uint16>(code.argumentWords + place_);
+            }
+            .Local(index) => return places[index],
+            .Field(index) => return simple(.GetField, wanted, cast<uint16>(script.fields[index].index)),
+            .Step => return simple(.GetStep, wanted),
+            .Letter(isY) => return simple(if (isY) Op.GetY else Op.GetX, wanted, word(value.parts[0])),
+            .Not => return simple(.Not, wanted, word(value.parts[0])),
+            .ToFloat => return simple(.ToFloat, wanted, word(value.parts[0])),
+            .Negative =>
+            {
+                val op = switch (value.form.kind)
+                {
+                    .Int => Op.NegativeInt,
+                    .Float => Op.NegativeFloat,
+                    else => Op.NegativeVector,
+                };
+                return simple(op, wanted, word(value.parts[0]));
+            }
+            .Vector =>
+            {
+                val x = word(value.parts[0]);
+                return simple(.MakeVector, wanted, x, word(value.parts[1]));
+            }
+            .Choice => return choice(.Words, value, wanted),
+            .Call(_) => return call(value),
+            .Item =>
+            {
+                val index = word(value.parts[1]);
+                line = value.line;
+                return simple(.GetWord, wanted, placeOf(value.parts[0]), index);
+            }
+            .Count => return simple(if (bankOf(value.parts[0].form) == .TextLists) Op.CountTexts else Op.CountWords, wanted, placeOf(value.parts[0])),
+            .Builtin(builtin_) => return builtin(value, builtin_, wanted),
+            .Both(operation) => return both(value, operation, wanted),
+            else => panic("this is not a word"),
+        }
+    }
+
+    uint16 simple(Op op, ?uint16 wanted, uint16 b = 0, uint16 c = 0) var
+    {
+        val target = wanted ?? take(.Words);
+        emit(op, target, b, c);
+        return target;
+    }
+
+    uint16 builtin(program.Value value, program.Builtin which, ?uint16 wanted) var
+    {
+        if (which == .Axis || which == .Pressed)
+        {
+            return simple(if (which == .Axis) Op.Axis else Op.Pressed, wanted, text(value.parts[0]));
+        }
+        val first = word(value.parts[0]);
+        uint16 second = if (value.parts.length > 1) word(value.parts[1]) else 0;
+        val isInt = value.form.kind == .Int;
+        return simple(switch (which)
+        {
+            .Min => if (isInt) Op.MinInt else Op.MinFloat,
+            .Max => if (isInt) Op.MaxInt else Op.MaxFloat,
+            .Abs => Op.Abs,
+            .Floor => Op.Floor,
+            .Sqrt => Op.Sqrt,
+            .Sin => Op.Sin,
+            .Cos => Op.Cos,
+            .Length => Op.Length,
+            .Whole => Op.Whole,
+            else => Op.Random,
+        }, wanted, first, second);
+    }
+
+    uint16 both(program.Value value, program.Operator operation, ?uint16 wanted) var
+    {
+        if (operation == .And || operation == .Or)
+        {
+            val target = wanted ?? take(.Words);
+            into(.Words, value.parts[0], target);
+            val end = jump(if (operation == .And) Op.JumpIfFalse else Op.JumpIfTrue, target);
+            into(.Words, value.parts[1], target);
+            land(end);
+            return target;
+        }
+        val kind = value.parts[0].form.kind;
+        if (kind == .Text)
+        {
+            var left = text(value.parts[0]);
+            if (hasCall(value.parts[1]) && left & fieldBit != 0)
+            {
+                // The call could change the field.
+                val copy = take(.Texts);
+                move(.Texts, copy, left);
+                left = copy;
+            }
+            val target = simple(.EqualText, wanted, left, text(value.parts[1]));
+            if (operation == .Unequal)
+            {
+                emit(.Not, target, target);
+            }
+            return target;
+        }
+        val left = word(value.parts[0]);
+        val right = word(value.parts[1]);
+        line = value.line;
+        val isInt = kind == .Int;
+        val isVector = kind == .Vector2;
+        val isMore = operation == .More || operation == .MoreOrEqual;
+        val op = switch (operation)
+        {
+            .Add => if (isInt) Op.AddInt else if (isVector) Op.AddVector else Op.AddFloat,
+            .Subtract => if (isInt) Op.SubtractInt else if (isVector) Op.SubtractVector else Op.SubtractFloat,
+            .Multiply => if (isInt) Op.MultiplyInt else if (isVector) Op.MultiplyVector else Op.MultiplyFloat,
+            .Divide => if (isInt) Op.DivideInt else Op.DivideFloat,
+            .Rest => Op.RestInt,
+            .Less, .More => if (isInt) Op.LessInt else Op.LessFloat,
+            .LessOrEqual, .MoreOrEqual => if (isInt) Op.LessOrEqualInt else Op.LessOrEqualFloat,
+            else => if (isVector) Op.EqualVector else if (kind == .Float) Op.EqualFloat else Op.EqualWord,
+        };
+        val target = simple(op, wanted, if (isMore) right else left, if (isMore) left else right);
+        if (operation == .Unequal)
+        {
+            emit(.Not, target, target);
+        }
+        return target;
+    }
+}

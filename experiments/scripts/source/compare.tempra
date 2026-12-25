@@ -1,0 +1,99 @@
+// Runs scripts as bytecode and as native code, with the same random events, and compares all
+// that they do: compare <script> <seeds>
+
+import check;
+import code;
+import machine;
+import made;
+import program;
+import read;
+import std.console;
+import std.files;
+import std.processes;
+import std.random;
+import world;
+
+!void main([]string arguments)
+{
+    val file = read.read(try files.readText(arguments[0])) catch (error) stop(error);
+    val objects = check.check(file) catch (error) stop(error);
+    val seeds = arguments[1].parse<uint64>() catch (_) 1;
+    var lines = 0;
+    var mistakes = 0;
+    var different = 0;
+    // Every object has a game of its own, so one mistake hides nothing.
+    for (i, object in objects)
+    {
+        for (seed in 0..seeds)
+        {
+            var scripts = made.scripts();
+            val bytecode = play(object, new machine.Machine(code.compile(object)), seed);
+            val native = play(object, scripts.removeAt(i), seed);
+            for (each in bytecode.split("\n"))
+            {
+                lines += 1;
+                mistakes += if (each.startsWith("line ")) 1 else 0;
+            }
+            if (bytecode != native)
+            {
+                different += 1;
+                if (different <= 3)
+                {
+                    console.printLine("{object.name} with seed {seed} differs");
+                    try files.writeText("/tmp/bytecode{different}.txt", bytecode);
+                    try files.writeText("/tmp/native{different}.txt", native);
+                }
+            }
+        }
+    }
+    console.printLine("{objects.length} scripts, {seeds} runs each, {lines} lines, {mistakes} stopped by a mistake, {different} different");
+    processes.exit(if (different == 0) 0 else 1);
+}
+
+string play(program.Object object, own *world.Script script, uint64 seed)
+{
+    var game = world.Game {};
+    game.world.dice = random.Random(seed);
+    game.add(script);
+    var dice = random.Random(seed + 1000);
+    var string result = "";
+    for (_ in 0..12)
+    {
+        game.world.inputs = [world.Input { name = "walk", value = cast<float32>(dice.between(-1, 1)) }, world.Input { name = "fire", value = cast<float32>(dice.between(0, 1)) }];
+        var List<world.Event> events = [];
+        for (event in object.events)
+        {
+            if (dice.chance(0.4))
+            {
+                events.add(world.Event { name = event.name.clone(), arguments = argumentsFor(event, var dice) });
+            }
+        }
+        game.frame(if (dice.chance(0.5)) 0.25 else 0.1, events.view());
+        result.append(game.state());
+        game.world.output.clear();
+    }
+    return result;
+}
+
+List<world.Argument> argumentsFor(program.Event event, var random.Random dice)
+{
+    var List<world.Argument> result = [];
+    for (form in event.forms)
+    {
+        result.add(switch (form.kind)
+        {
+            .Int => world.Argument.Int(dice.between(-3, 12)),
+            .Float => world.Argument.Float(cast<float32>(dice.between(-8, 8)) * 0.37),
+            .Bool => world.Argument.Bool(dice.chance(0.5)),
+            .Text => world.Argument.Text(string(if (dice.chance(0.5)) "Bob" else "Ada")),
+            else => world.Argument.Vector2(world.Vector2 { x = cast<float32>(dice.between(-3, 3)) * 0.5, y = 2 }),
+        });
+    }
+    return result;
+}
+
+never stop(read.Error error)
+{
+    console.printErrorLine("{error.describe()}");
+    processes.exit(1);
+}

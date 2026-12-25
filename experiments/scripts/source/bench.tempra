@@ -1,0 +1,62 @@
+// Measures the scripts in samples/speed.ridge as bytecode and as native code.
+
+import check;
+import code;
+import machine;
+import made;
+import read;
+import std.console;
+import std.files;
+import std.time;
+import world;
+
+!void main([]string arguments)
+{
+    val file = read.read(try files.readText(arguments[0])) catch (error) panic("{error.describe()}");
+    val objects = check.check(file) catch (error) panic("{error.describe()}");
+    for (name in ["fibonacci", "sort", "waves"])
+    {
+        var scripts = made.scripts();
+        val bytecode = measure(new machine.Machine(code.compile(objects[0])), name);
+        val native = measure(scripts.removeAt(0), name);
+        console.printLine("{name}: bytecode {bytecode:.1} ms, native {native:.1} ms");
+    }
+    var asBytecode = world.Game {};
+    var asNative = world.Game {};
+    for (_ in 0..10000)
+    {
+        var scripts = made.scripts();
+        asBytecode.add(new machine.Machine(code.compile(objects[1])));
+        asNative.add(scripts.removeAt(1));
+    }
+    val bytecode = measureFrames(var asBytecode);
+    val native = measureFrames(var asNative);
+    console.printLine("10,000 objects, one frame: bytecode {bytecode:.2} ms, native {native:.2} ms");
+}
+
+float64 measure(own *world.Script script, str name)
+{
+    var game = world.Game {};
+    game.add(script);
+    val events = [world.Event { name = string(name) }];
+    var best = 1000000.0;
+    for (_ in 0..5)
+    {
+        val watch = time.Stopwatch();
+        game.frame(0.01, events[..]);
+        best = min(best, watch.elapsed().inMilliseconds());
+    }
+    return best;
+}
+
+float64 measureFrames(var world.Game game)
+{
+    var best = 1000000.0;
+    for (_ in 0..60)
+    {
+        val watch = time.Stopwatch();
+        game.frame(0.016, []);
+        best = min(best, watch.elapsed().inMilliseconds());
+    }
+    return best;
+}

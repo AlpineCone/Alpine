@@ -1,0 +1,907 @@
+// Finds out what every name and value in a script is, and reports what does not fit. This is a
+// part of the language: numbers, vectors, texts, lists, functions, events and `wait`.
+
+import graph;
+import program;
+import read;
+import tree;
+import write;
+
+struct Known
+{
+    string name;
+    usize local;
+}
+
+/// The function that is being checked.
+struct Body
+{
+    program.Function function;
+    List<Known> names = [];
+    usize loops = 0;
+}
+
+public read.Error!List<program.Object> check(tree.Node file)
+{
+    var List<program.Object> result = [];
+    for (node in file.parts)
+    {
+        if (node.kind != .Object)
+        {
+            fail wrong(node.line, "this part of the language is not in the test");
+        }
+        result.add(try objectOf(&node));
+    }
+    return result;
+}
+
+read.Error wrong(uint32 line, str message)
+{
+    return .At(line, string(message));
+}
+
+read.Error!program.Object objectOf(*tree.Node node)
+{
+    var checker = Checker { object = program.Object { name = node.text.clone() } };
+    checker.object.fields.add(program.Field
+    {
+        name = "position",
+        form = program.Form { kind = .Vector2 },
+        start = program.Value { form = program.Form { kind = .Vector2 }, what = .Vector, parts = [zero(.Float), zero(.Float)] },
+    });
+    for (part in node.parts)
+    {
+        try checker.collect(&part);
+    }
+    for (part in node.parts)
+    {
+        if (part.kind == .Function || part.kind == .Handler)
+        {
+            try checker.finish(&part);
+        }
+    }
+    return checker.object;
+}
+
+program.Value zero(program.Base base_)
+{
+    program.What what = switch (base_)
+    {
+        .Float => .Float(0),
+        .Bool => .Truth(false),
+        .Text => .Text,
+        .Vector2 => .Vector,
+        else => .Int(0),
+    };
+    var result = program.Value { form = program.Form { kind = base_ }, what = what };
+    if (base_ == .Vector2)
+    {
+        result.parts.add(zero(.Float));
+        result.parts.add(zero(.Float));
+    }
+    return result;
+}
+
+string nameOf(program.Form form)
+{
+    val name = switch (form.kind)
+    {
+        .Nothing => "nothing",
+        .Int => "int",
+        .Float => "float",
+        .Bool => "bool",
+        .Text => "string",
+        .Vector2 => "Vector2",
+    };
+    return if (form.isList) "List<{name}>" else string(name);
+}
+
+read.Error!program.Form formCalled(*tree.Node node)
+{
+    if (node.text == "List" && node.parts.length == 1 && node.parts[0].text != "List")
+    {
+        return program.Form { kind = (try formCalled(&node.parts[0])).kind, isList = true };
+    }
+    program.Base base_ = switch (node.text[..])
+    {
+        "void" => .Nothing,
+        "int" => .Int,
+        "float" => .Float,
+        "bool" => .Bool,
+        "string" => .Text,
+        "Vector2" => .Vector2,
+        else => fail wrong(node.line, "there is no type '{node.text}' in the test"),
+    };
+    return program.Form { kind = base_ };
+}
+
+/// Whether it is a variable or a field.
+bool hasName(program.Value value)
+{
+    return switch (value.what)
+    {
+        .Local(_), .Field(_) => true,
+        else => false,
+    };
+}
+
+struct Checker
+{
+    program.Object object;
+
+    // ----------------------------------------------------------- declarations
+
+    read.Error!void collect(*tree.Node node) var
+    {
+        val isTaken = node.kind != .Handler && (object.fields.any((each) => each.name == node.text) ||
+            object.events.any((each) => each.name == node.text) || object.functions.any((each) => !each.isHandler && each.name == node.text));
+        if (isTaken)
+        {
+            fail wrong(node.line, "there are two '{node.text}'");
+        }
+        switch (node.kind)
+        {
+            .Field =>
+            {
+                val form = try formCalled(&node.parts[0]);
+                var start = if (form.isList) program.Value { form = form, what = .List } else zero(form.kind);
+                if (node.parts.length > 1)
+                {
+                    var nobody = Body { function = program.Function { name = "", line = node.line, result = program.Form { kind = .Nothing } } };
+                    start = try fitted(try valueOf(var nobody, &node.parts[1], form), form, node.line);
+                    if (!isFixed(start))
+                    {
+                        fail wrong(node.line, "the first value of a field has to be fixed");
+                    }
+                }
+                object.fields.add(program.Field { name = node.text.clone(), form = form, start = start });
+            }
+            .Event =>
+            {
+                var event = program.Event { name = node.text.clone() };
+                for (parameter in node.parts)
+                {
+                    event.forms.add(try plainForm(&parameter.parts[0]));
+                }
+                object.events.add(event);
+            }
+            .Function, .Handler =>
+            {
+                val isHandler = node.kind == .Handler;
+                var function = program.Function
+                {
+                    name = node.text.clone(),
+                    line = node.line,
+                    isHandler = isHandler,
+                    restarts = isHandler && node.words.any((word) => word == "restart"),
+                    result = if (isHandler) program.Form { kind = .Nothing } else try formCalled(&node.parts[0]),
+                    source = write.write(tree.Node { kind = .File, parts = [graph.cloneOf(*node)] }),
+                };
+                if (function.result.isList)
+                {
+                    fail wrong(node.line, "functions do not return lists in the test");
+                }
+                for (parameter in node.parts[(if (isHandler) 0 else 1)..node.parts.length - 1])
+                {
+                    function.locals.add(program.Local { name = parameter.text.clone(), form = try plainForm(&parameter.parts[0]), canChange = false });
+                }
+                function.parameterCount = function.locals.length;
+                object.functions.add(function);
+            }
+            else => fail wrong(node.line, "this part of the language is not in the test"),
+        }
+    }
+
+    read.Error!program.Form plainForm(*tree.Node node)
+    {
+        val form = try formCalled(node);
+        if (form.isList || form.kind == .Nothing)
+        {
+            fail wrong(node.line, "parameters are no lists in the test");
+        }
+        return form;
+    }
+
+    bool isFixed(program.Value value)
+    {
+        val isSimple = switch (value.what)
+        {
+            .Int(_), .Float(_), .Truth(_), .Text, .Vector, .List, .ToFloat, .Negative => true,
+            else => false,
+        };
+        return isSimple && value.parts.all((part) => isFixed(part));
+    }
+
+    read.Error!void finish(*tree.Node node) var
+    {
+        val index = object.functions.findWhere((each) => each.line == node.line && each.name == node.text) ?? panic("the function was not collected");
+        var body = Body { function = exchange(var object.functions[index], program.Function { name = "", line = 0, result = program.Form { kind = .Nothing } }) };
+        // Others may call it meanwhile.
+        object.functions[index].name = body.function.name.clone();
+        object.functions[index].isHandler = body.function.isHandler;
+        object.functions[index].result = body.function.result;
+        object.functions[index].parameterCount = body.function.parameterCount;
+        val parameters = exchange(var body.function.locals, []);
+        for (each in parameters)
+        {
+            object.functions[index].locals.add(program.Local { name = each.name.clone(), form = each.form, canChange = false });
+            _ = try newLocal(var body, node.line, each.name, each.form, false);
+        }
+        val steps = try stepsOf(var body, &node.parts[node.parts.length - 1]);
+        if (body.function.result.kind != .Nothing && !alwaysReturns(steps))
+        {
+            fail wrong(node.line, "'{node.text}' can end without a result");
+        }
+        body.function.body = steps;
+        object.functions[index] = body.function;
+    }
+
+    bool alwaysReturns([]program.Step steps)
+    {
+        if (steps.isEmpty)
+        {
+            return false;
+        }
+        return switch (steps[steps.length - 1])
+        {
+            .Return(_) => true,
+            .If(_, then, otherwise) => alwaysReturns(then) && alwaysReturns(otherwise),
+            else => false,
+        };
+    }
+
+    read.Error!usize newLocal(var Body body, uint32 line, str name, program.Form form, bool canChange)
+    {
+        if (body.names.any((each) => each.name == name) || object.fields.any((each) => each.name == name))
+        {
+            fail wrong(line, "there is a '{name}' here already");
+        }
+        body.names.add(Known { name = string(name), local = body.function.locals.length });
+        return addLocal(var body, name, form, canChange);
+    }
+
+    /// One that no name leads to.
+    usize addLocal(var Body body, str name, program.Form form, bool canChange)
+    {
+        body.function.locals.add(program.Local { name = string(name), form = form, canChange = canChange });
+        return body.function.locals.length - 1;
+    }
+
+    // ------------------------------------------------------------- statements
+
+    read.Error!List<program.Step> stepsOf(var Body body, *tree.Node block)
+    {
+        val before = body.names.length;
+        var List<program.Step> steps = [];
+        for (node in block.parts)
+        {
+            try addStep(var body, var steps, &node);
+        }
+        body.names.shorten(before);
+        return steps;
+    }
+
+    read.Error!void addStep(var Body body, var List<program.Step> steps, *tree.Node node)
+    {
+        val line = node.line;
+        switch (node.kind)
+        {
+            .Val, .Var =>
+            {
+                val given = try valueOf(var body, &node.parts[0], null);
+                if (given.form.kind == .Nothing)
+                {
+                    fail wrong(line, "this has no value");
+                }
+                val local = try newLocal(var body, line, node.text, given.form, node.kind == .Var);
+                steps.add(.Declare(local, given));
+            }
+            .Typed =>
+            {
+                val form = try formCalled(&node.parts[0]);
+                val given = try fitted(try valueOf(var body, &node.parts[1], form), form, line);
+                steps.add(.Declare(try newLocal(var body, line, node.text, form, true), given));
+            }
+            .Assignment => try assignment(var body, var steps, node),
+            .Do => steps.add(try action(var body, &node.parts[0])),
+            .If =>
+            {
+                val condition = try conditionOf(var body, &node.parts[0]);
+                val then = try stepsOf(var body, &node.parts[1]);
+                var List<program.Step> otherwise = [];
+                if (node.parts.length > 2 && node.parts[2].kind == .If)
+                {
+                    try addStep(var body, var otherwise, &node.parts[2]);
+                }
+                else if (node.parts.length > 2)
+                {
+                    otherwise = try stepsOf(var body, &node.parts[2]);
+                }
+                steps.add(.If(condition, then, otherwise));
+            }
+            .While =>
+            {
+                val condition = try conditionOf(var body, &node.parts[0]);
+                body.loops += 1;
+                steps.add(.While(condition, try stepsOf(var body, &node.parts[1])));
+                body.loops -= 1;
+            }
+            .For => try loop(var body, var steps, node),
+            .Wait =>
+            {
+                try mayWait(var body, line);
+                steps.add(.Wait(try fitted(try valueOf(var body, &node.parts[0], null), program.Form { kind = .Float }, line)));
+            }
+            .WaitUntil =>
+            {
+                try mayWait(var body, line);
+                steps.add(.WaitUntil(try conditionOf(var body, &node.parts[0])));
+            }
+            .Return =>
+            {
+                val wanted = body.function.result;
+                if ((wanted.kind == .Nothing) != node.parts.isEmpty)
+                {
+                    fail wrong(line, "this does not fit the result of '{body.function.name}'");
+                }
+                if (node.parts.isEmpty)
+                {
+                    steps.add(.Return(null));
+                }
+                else
+                {
+                    steps.add(.Return(try fitted(try valueOf(var body, &node.parts[0], null), wanted, line)));
+                }
+            }
+            .Break, .Continue =>
+            {
+                if (body.loops == 0)
+                {
+                    fail wrong(line, "this is not in a loop");
+                }
+                steps.add(if (node.kind == .Break) program.Step.Break else program.Step.Continue);
+            }
+            else => fail wrong(line, "this part of the language is not in the test"),
+        }
+    }
+
+    read.Error!void mayWait(var Body body, uint32 line)
+    {
+        if (!body.function.isHandler)
+        {
+            fail wrong(line, "only handlers can wait");
+        }
+        body.function.waits = true;
+    }
+
+    read.Error!void assignment(var Body body, var List<program.Step> steps, *tree.Node node)
+    {
+        var place = try valueOf(var body, &node.parts[0], null);
+        try requirePlace(body, place, node.line);
+        // The index is worked out once, and before the value.
+        if (place.what == .Item)
+        {
+            fixIndex(var body, var steps, var place);
+        }
+        else if (!place.parts.isEmpty && place.parts[0].what == .Item)
+        {
+            fixIndex(var body, var steps, var place.parts[0]);
+        }
+        var given = try valueOf(var body, &node.parts[1], place.form);
+        if (node.text != "=")
+        {
+            given = try both(operatorCalled(node.text[..1]), copyOf(place), given, node.line);
+        }
+        val wanted = place.form;
+        steps.add(.Assign(place, try fitted(given, wanted, node.line)));
+    }
+
+    void fixIndex(var Body body, var List<program.Step> steps, var program.Value item)
+    {
+        val isStable = switch (item.parts[1].what)
+        {
+            .Int(_) => true,
+            .Local(index) => !body.function.locals[index].canChange,
+            else => false,
+        };
+        if (!isStable)
+        {
+            val local = addLocal(var body, "place", program.Form { kind = .Int }, false);
+            steps.add(.Declare(local, exchange(var item.parts[1], localOf(body, local))));
+        }
+    }
+
+    program.Value localOf(Body body, usize local)
+    {
+        return program.Value { form = body.function.locals[local].form, what = .Local(local) };
+    }
+
+    read.Error!void requirePlace(Body body, program.Value value, uint32 line)
+    {
+        switch (value.what)
+        {
+            .Field(_) => return,
+            .Local(index) =>
+            {
+                if (body.function.locals[index].canChange)
+                {
+                    return;
+                }
+                fail wrong(line, "'{body.function.locals[index].name}' cannot change");
+            }
+            .Item => return try requirePlace(body, value.parts[0], line),
+            .Letter(_) => return try requirePlace(body, value.parts[0], line),
+            else =>
+            {
+            }
+        }
+        fail wrong(line, "this cannot be changed");
+    }
+
+    read.Error!void loop(var Body body, var List<program.Step> steps, *tree.Node node)
+    {
+        val line = node.line;
+        val before = body.names.length;
+        val int = program.Form { kind = .Int };
+        val first = try valueOf(var body, &node.parts[0], null);
+        val block = &node.parts[node.parts.length - 1];
+        if (node.parts.length == 3)
+        {
+            val end = try fitted(try valueOf(var body, &node.parts[1], null), int, line);
+            val start = try fitted(first, int, line);
+            val local = try newLocal(var body, line, node.words[0], int, false);
+            body.loops += 1;
+            steps.add(.Range(local, start, end, try stepsOf(var body, block)));
+            body.loops -= 1;
+            body.names.shorten(before);
+            return;
+        }
+        if (!first.form.isList)
+        {
+            fail wrong(line, "a loop needs a list, or two numbers");
+        }
+        // Goes on as long as there are items, also when their number changes meanwhile.
+        val item = program.Form { kind = first.form.kind };
+        val isPlace = hasName(first);
+        var list = first;
+        if (!isPlace)
+        {
+            val local = addLocal(var body, "items", list.form, false);
+            steps.add(.Declare(local, list));
+            list = localOf(body, local);
+        }
+        val next = addLocal(var body, "next", int, true);
+        steps.add(.Declare(next, zero(.Int)));
+        val count = program.Value { form = int, what = .Count, parts = [copyOf(list)], line = line };
+        val condition = program.Value { form = program.Form { kind = .Bool }, what = .Both(.Less), parts = [localOf(body, next), count], line = line };
+        var List<program.Step> inside = [];
+        if (node.words.length == 2)
+        {
+            inside.add(.Declare(try newLocal(var body, line, node.words[0], int, false), localOf(body, next)));
+        }
+        val each = try newLocal(var body, line, node.words[node.words.length - 1], item, false);
+        inside.add(.Declare(each, program.Value { form = item, what = .Item, parts = [list, localOf(body, next)], line = line }));
+        val one = program.Value { form = int, what = .Int(1) };
+        inside.add(.Assign(localOf(body, next), program.Value { form = int, what = .Both(.Add), parts = [localOf(body, next), one] }));
+        body.loops += 1;
+        for (inner in block.parts)
+        {
+            try addStep(var body, var inside, &inner);
+        }
+        body.loops -= 1;
+        steps.add(.While(condition, inside));
+        body.names.shorten(before);
+    }
+
+    /// A call that stands for itself.
+    read.Error!program.Step action(var Body body, *tree.Node node)
+    {
+        val target = &node.parts[0];
+        val arguments = node.parts[1..];
+        if (target.kind == .Member && (target.text == "add" || target.text == "removeAt") && arguments.length == 1)
+        {
+            val list = try valueOf(var body, &target.parts[0], null);
+            if (list.form.isList)
+            {
+                try requirePlace(body, list, node.line);
+                val isAdd = target.text == "add";
+                val wanted = program.Form { kind = if (isAdd) list.form.kind else .Int };
+                var given = try fitted(try valueOf(var body, &arguments[0], null), wanted, node.line);
+                given.line = node.line;
+                return if (isAdd) program.Step.Add(list, given) else program.Step.Remove(list, given);
+            }
+        }
+        if (target.kind == .Name && target.text == "print" && arguments.length == 1)
+        {
+            return .Print(try fitted(try valueOf(var body, &arguments[0], null), program.Form { kind = .Text }, node.line));
+        }
+        val event = object.events.findWhere((each) => target.kind == .Name && each.name == target.text);
+        if (event != null)
+        {
+            var List<program.Value> given = [];
+            if (arguments.length != object.events[event].forms.length)
+            {
+                fail wrong(node.line, "'{target.text}' takes {object.events[event].forms.length} values");
+            }
+            for (i, form in object.events[event].forms)
+            {
+                given.add(try fitted(try valueOf(var body, &arguments[i], null), form, node.line));
+            }
+            return .Send(event, given);
+        }
+        val called = try valueOf(var body, node, null);
+        return switch (called.what)
+        {
+            .Call(_) => program.Step.Do(called),
+            else => fail wrong(node.line, "the result is not used"),
+        };
+    }
+
+    // ----------------------------------------------------------------- values
+
+    read.Error!program.Value conditionOf(var Body body, *tree.Node node)
+    {
+        return try fitted(try valueOf(var body, node, null), program.Form { kind = .Bool }, node.line);
+    }
+
+    /// Turns whole numbers into those with a fraction where one is needed.
+    read.Error!program.Value fitted(own program.Value value, program.Form wanted, uint32 line)
+    {
+        if (value.form == wanted)
+        {
+            return value;
+        }
+        if (value.form == program.Form { kind = .Int } && wanted == program.Form { kind = .Float })
+        {
+            return program.Value { form = wanted, what = .ToFloat, parts = [value], line = line };
+        }
+        fail wrong(line, "expected {nameOf(wanted)}, found {nameOf(value.form)}");
+    }
+
+    read.Error!program.Value valueOf(var Body body, *tree.Node node, ?program.Form wanted)
+    {
+        var result = try unplacedValue(var body, node, wanted);
+        result.line = node.line;
+        return result;
+    }
+
+    read.Error!program.Value unplacedValue(var Body body, *tree.Node node, ?program.Form wanted)
+    {
+        val line = node.line;
+        switch (node.kind)
+        {
+            .Whole =>
+            {
+                val number = node.text.parse<int32>() catch (_) fail wrong(line, "{node.text} is too large");
+                return program.Value { form = program.Form { kind = .Int }, what = .Int(number) };
+            }
+            .Number =>
+            {
+                val number = node.text.parse<float32>() catch (_) fail wrong(line, "{node.text} is too large");
+                return program.Value { form = program.Form { kind = .Float }, what = .Float(number) };
+            }
+            .True, .False => return program.Value { form = program.Form { kind = .Bool }, what = .Truth(node.kind == .True) },
+            .Text => return program.Value { form = program.Form { kind = .Text }, what = .Text, text = lettersOf(node.text) },
+            .Format =>
+            {
+                var result = program.Value { form = program.Form { kind = .Text }, what = .Format };
+                for (part in node.parts)
+                {
+                    val given = try valueOf(var body, &part, null);
+                    if (given.form.isList || given.form.kind == .Nothing)
+                    {
+                        fail wrong(line, "{nameOf(given.form)} cannot stand in a text");
+                    }
+                    result.parts.add(given);
+                }
+                return result;
+            }
+            .Name => return try named(body, node),
+            .Member => return try member(var body, node),
+            .Item =>
+            {
+                val list = try valueOf(var body, &node.parts[0], null);
+                val isPlace = hasName(list);
+                if (!list.form.isList || !isPlace)
+                {
+                    fail wrong(line, "only lists have items");
+                }
+                val index = try fitted(try valueOf(var body, &node.parts[1], null), program.Form { kind = .Int }, line);
+                return program.Value { form = program.Form { kind = list.form.kind }, what = .Item, parts = [list, index] };
+            }
+            .List =>
+            {
+                var result = program.Value { form = wanted ?? program.Form { kind = .Nothing, isList = true }, what = .List };
+                for (part in node.parts)
+                {
+                    val given = try valueOf(var body, &part, null);
+                    if (result.form.kind == .Nothing)
+                    {
+                        result.form.kind = given.form.kind;
+                    }
+                    result.parts.add(try fitted(given, program.Form { kind = result.form.kind }, line));
+                }
+                if (!result.form.isList || result.form.kind == .Nothing)
+                {
+                    fail wrong(line, "a list does not fit here");
+                }
+                return result;
+            }
+            .Unary =>
+            {
+                val given = try valueOf(var body, &node.parts[0], null);
+                val isNot = node.text == "!";
+                val isNumber = given.form.kind == .Int || given.form.kind == .Float || given.form.kind == .Vector2;
+                if (given.form.isList || !(if (isNot) given.form.kind == .Bool else isNumber))
+                {
+                    fail wrong(line, "'{node.text}' does not work with {nameOf(given.form)}");
+                }
+                return program.Value { form = given.form, what = if (isNot) program.What.Not else program.What.Negative, parts = [given] };
+            }
+            .Binary =>
+            {
+                val left = try valueOf(var body, &node.parts[0], null);
+                return try both(operatorCalled(node.text), left, try valueOf(var body, &node.parts[1], null), line);
+            }
+            .Choice =>
+            {
+                val condition = try conditionOf(var body, &node.parts[0]);
+                val first = try valueOf(var body, &node.parts[1], wanted);
+                val second = try valueOf(var body, &node.parts[2], wanted);
+                val form = if (first.form.kind == .Int && second.form.kind == .Float) second.form else first.form;
+                if (form.isList || form.kind == .Nothing)
+                {
+                    fail wrong(line, "this cannot be chosen");
+                }
+                return program.Value { form = form, what = .Choice, parts = [condition, try fitted(first, form, line), try fitted(second, form, line)] };
+            }
+            .Call => return try call(var body, node),
+            else => fail wrong(line, "this part of the language is not in the test"),
+        }
+    }
+
+    read.Error!program.Value named(Body body, *tree.Node node)
+    {
+        val local = body.names.findWhere((each) => each.name == node.text);
+        if (local != null)
+        {
+            return localOf(body, body.names[local].local);
+        }
+        val field = object.fields.findWhere((each) => each.name == node.text);
+        if (field != null)
+        {
+            return program.Value { form = object.fields[field].form, what = .Field(field) };
+        }
+        if (node.text == "step")
+        {
+            return program.Value { form = program.Form { kind = .Float }, what = .Step };
+        }
+        fail wrong(node.line, "there is no '{node.text}' here");
+    }
+
+    read.Error!program.Value member(var Body body, *tree.Node node)
+    {
+        val given = try valueOf(var body, &node.parts[0], null);
+        if (given.form.isList && node.text == "length")
+        {
+            if (!hasName(given))
+            {
+                fail wrong(node.line, "this list has no name");
+            }
+            return program.Value { form = program.Form { kind = .Int }, what = .Count, parts = [given] };
+        }
+        if (given.form == program.Form { kind = .Vector2 } && (node.text == "x" || node.text == "y"))
+        {
+            return program.Value { form = program.Form { kind = .Float }, what = .Letter(node.text == "y"), parts = [given] };
+        }
+        fail wrong(node.line, "{nameOf(given.form)} has no '{node.text}'");
+    }
+
+    read.Error!program.Value both(program.Operator sign, own program.Value left, own program.Value right, uint32 line)
+    {
+        val bool_ = program.Form { kind = .Bool };
+        val a = left.form.kind;
+        val b = right.form.kind;
+        if (left.form.isList || right.form.isList)
+        {
+            fail wrong(line, "lists cannot be calculated");
+        }
+        val areNumbers = (a == .Int || a == .Float) && (b == .Int || b == .Float);
+        val shared = if (a == b) a else program.Base.Float;
+        switch (sign)
+        {
+            .And, .Or =>
+            {
+                return program.Value { form = bool_, what = .Both(sign), parts = [try fitted(left, bool_, line), try fitted(right, bool_, line)] };
+            }
+            .Equal, .Unequal, .Less, .LessOrEqual, .More, .MoreOrEqual =>
+            {
+                val isEquality = sign == .Equal || sign == .Unequal;
+                if (areNumbers || (isEquality && a == b && a != .Nothing))
+                {
+                    val form = program.Form { kind = shared };
+                    return program.Value { form = bool_, what = .Both(sign), parts = [try fitted(left, form, line), try fitted(right, form, line)] };
+                }
+            }
+            else =>
+            {
+                if (areNumbers && (sign != .Rest || shared == .Int))
+                {
+                    val form = program.Form { kind = shared };
+                    return program.Value { form = form, what = .Both(sign), parts = [try fitted(left, form, line), try fitted(right, form, line)] };
+                }
+                val vector = program.Form { kind = .Vector2 };
+                if (a == .Vector2 && b == .Vector2 && (sign == .Add || sign == .Subtract))
+                {
+                    return program.Value { form = vector, what = .Both(sign), parts = [left, right] };
+                }
+                if (a == .Vector2 && (b == .Int || b == .Float) && sign == .Multiply)
+                {
+                    return program.Value { form = vector, what = .Both(sign), parts = [left, try fitted(right, program.Form { kind = .Float }, line)] };
+                }
+            }
+        }
+        fail wrong(line, "this does not work with {nameOf(left.form)} and {nameOf(right.form)}");
+    }
+
+    read.Error!program.Value call(var Body body, *tree.Node node)
+    {
+        val line = node.line;
+        val target = &node.parts[0];
+        val arguments = node.parts[1..];
+        var List<program.Value> given = [];
+        for (argument in arguments)
+        {
+            given.add(try valueOf(var body, &argument, null));
+        }
+        if (target.kind == .Member && target.parts[0].kind == .Name && target.parts[0].text == "input")
+        {
+            val isAxis = target.text == "axis";
+            if ((!isAxis && target.text != "pressed") || given.length != 1 || given[0].form != program.Form { kind = .Text })
+            {
+                fail wrong(line, "input has 'axis' and 'pressed', which take a name");
+            }
+            return program.Value
+            {
+                form = program.Form { kind = if (isAxis) .Float else .Bool },
+                what = .Builtin(if (isAxis) .Axis else .Pressed),
+                parts = given,
+            };
+        }
+        if (target.kind != .Name)
+        {
+            fail wrong(line, "this cannot be called");
+        }
+        val name = &target.text;
+        val function = object.functions.findWhere((each) => !each.isHandler && each.name == name[..]);
+        if (function != null)
+        {
+            val called = &object.functions[function];
+            if (given.length != called.parameterCount)
+            {
+                fail wrong(line, "'{name[..]}' takes {called.parameterCount} values");
+            }
+            var List<program.Value> parts = [];
+            for (i, argument in given)
+            {
+                parts.add(try fitted(copyOf(argument), called.locals[i].form, line));
+            }
+            return program.Value { form = called.result, what = .Call(function), parts = parts };
+        }
+        return try builtin(name[..], given, line);
+    }
+
+    read.Error!program.Value builtin(str name, own List<program.Value> given, uint32 line)
+    {
+        val float = program.Form { kind = .Float };
+        if (name == "Vector2" && given.length == 2)
+        {
+            return program.Value { form = program.Form { kind = .Vector2 }, what = .Vector, parts = try allFitted(given, float, line) };
+        }
+        if (name == "clamp" && given.length == 3)
+        {
+            // Two calls: the larger one of the value and the lowest, and then the smaller one.
+            var parts = given;
+            val highest = parts.removeLast() ?? panic("there are three");
+            val inner = try builtin("max", parts, line);
+            return try builtin("min", [inner, highest], line);
+        }
+        if ((name == "min" || name == "max") && given.length == 2)
+        {
+            val isWhole = given.all((each) => each.form == program.Form { kind = .Int });
+            val form = if (isWhole) program.Form { kind = .Int } else float;
+            return program.Value { form = form, what = .Builtin(if (name == "min") .Min else .Max), parts = try allFitted(given, form, line) };
+        }
+        if (name == "random" && given.length == 2)
+        {
+            return program.Value { form = float, what = .Builtin(.Random), parts = try allFitted(given, float, line) };
+        }
+        if (name == "length" && given.length == 1 && given[0].form == program.Form { kind = .Vector2 })
+        {
+            return program.Value { form = float, what = .Builtin(.Length), parts = given };
+        }
+        program.Builtin found = switch (name)
+        {
+            "abs" => .Abs,
+            "floor" => .Floor,
+            "sqrt" => .Sqrt,
+            "sin" => .Sin,
+            "cos" => .Cos,
+            "int" => .Whole,
+            else => fail wrong(line, "there is no function '{name}' that takes this"),
+        };
+        if (given.length != 1)
+        {
+            fail wrong(line, "'{name}' takes one value");
+        }
+        val form = program.Form { kind = if (found == .Whole) .Int else .Float };
+        return program.Value { form = form, what = .Builtin(found), parts = try allFitted(given, float, line) };
+    }
+
+    read.Error!List<program.Value> allFitted(own List<program.Value> values, program.Form form, uint32 line)
+    {
+        var List<program.Value> result = [];
+        for (value in values)
+        {
+            result.add(try fitted(copyOf(value), form, line));
+        }
+        return result;
+    }
+}
+
+public program.Value copyOf(program.Value value)
+{
+    var result = program.Value { form = value.form, what = value.what, text = value.text.clone(), line = value.line };
+    for (part in value.parts)
+    {
+        result.parts.add(copyOf(part));
+    }
+    return result;
+}
+
+program.Operator operatorCalled(str sign)
+{
+    return switch (sign)
+    {
+        "+" => .Add,
+        "-" => .Subtract,
+        "*" => .Multiply,
+        "/" => .Divide,
+        "%" => .Rest,
+        "==" => .Equal,
+        "!=" => .Unequal,
+        "<" => .Less,
+        "<=" => .LessOrEqual,
+        ">" => .More,
+        ">=" => .MoreOrEqual,
+        "&&" => .And,
+        else => .Or,
+    };
+}
+
+/// The text without its escapes.
+string lettersOf(str text)
+{
+    var string result = "";
+    var usize next = 0;
+    while (next < text.length)
+    {
+        if (text[next] == '\\' && next + 1 < text.length)
+        {
+            next += 1;
+            result.append(switch (text[next])
+            {
+                'n' => "\n",
+                't' => "\t",
+                else => text[next..next + 1],
+            });
+        }
+        else
+        {
+            result.append(text[next..next + 1]);
+            next += if (text[next..].startsWith("{{{{") || text[next..].startsWith("}}}}")) 1 else 0;
+        }
+        next += 1;
+    }
+    return result;
+}

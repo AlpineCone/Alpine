@@ -1,0 +1,80 @@
+// A script with everything that the test can run.
+object Fighter
+{
+    float speed = 9;
+    int health = 10;
+    string nickname = "Ada";
+    List<int> points = [3, 1, 2];
+    List<string> names = [];
+    bool isReady = false;
+    event hurt(int left, string who);
+    event hit(int damage, string who);
+
+    int fib(int n)
+    {
+        if (n < 2)
+        {
+            return n;
+        }
+        return fib(n - 1) + fib(n - 2);
+    }
+
+    string greeting(string who, bool isLoud)
+    {
+        return if (isLoud) "HEY {who}!" else "hello {who}";
+    }
+
+    void sort()
+    {
+        for (i in 0..points.length)
+        {
+            for (j in i + 1..points.length)
+            {
+                if (points[j] < points[i])
+                {
+                    val other = points[i];
+                    points[i] = points[j];
+                    points[j] = other;
+                }
+            }
+        }
+    }
+
+    on start
+    {
+        print("fib {fib(15)} {greeting(nickname, true)}");
+        sort();
+        for (i, each in points)
+        {
+            print("{i}: {each}");
+        }
+        names.add("x");
+        names.add(greeting("y", false));
+        for (count in 0..3)
+        {
+            wait 0.5;
+            print("count {count} at {position} {names[count % 2]}");
+        }
+        wait until isReady && health < 10;
+        print("ready with {health}");
+        health = 3 / (health - 7);
+    }
+
+    on update
+    {
+        position.x += clamp(speed * step, -2, 2);
+        position += Vector2(0, 1) * step;
+    }
+
+    on hit(int damage, string who) restart
+    {
+        health -= damage;
+        isReady = true;
+        hurt(health, who);
+    }
+
+    on hurt(int left, string who)
+    {
+        print("{who} hurt {nickname}, {left} left");
+    }
+}
