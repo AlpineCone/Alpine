@@ -1,0 +1,16 @@
+import world.weather as weather;
+val limit = 4;
+object A
+{
+    Map<string, List<?int>> table = [];
+    on start
+    {
+        List<int> a = [1, 2, 3];
+        a.sort((x, y) => x > y);
+        for (i, each in a) { a[i] = each * 2; }
+        for (i in 0 .. a.length) { if (i % 2 == 0 && !(a[i] < 3)) { continue; } else if (i > 5) { break; } else { return; } }
+        every (2) { print("{i}"); }
+        val b = target?.health ?? 0;
+        wait until b == 3 || a exists;
+    }
+}

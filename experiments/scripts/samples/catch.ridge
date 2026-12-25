@@ -1,0 +1,50 @@
+// Game 1, Catch the Snow
+object Basket
+{
+    float speed = 9;
+    int score = 0;
+    event caught(int score);
+
+    on update
+    {
+        position.x += input.axis("walk") * speed * step;
+        position.x = clamp(position.x, -8, 8);
+    }
+
+    on touch(Snowflake flake)
+    {
+        score += flake.points;
+        flake.remove();
+        caught(score);
+    }
+}
+
+object Sky
+{
+    Template flake = "snowflake.scene";
+    float pause = 1.5;
+
+    on start
+    {
+        while (true)
+        {
+            spawn(flake, Vector2(random(-8, 8), 6));
+            wait pause;
+            pause = max(0.3, pause * 0.98);
+        }
+    }
+}
+
+object ScoreText
+{
+    needs Text;
+    Basket basket;
+
+    on basket.caught(int score)
+    {
+        text.content = "Score: {score}";
+        text.scale = 1.3;
+        wait 0.1;
+        text.scale = 1;
+    }
+}

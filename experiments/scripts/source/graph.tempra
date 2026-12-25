@@ -1,0 +1,592 @@
+// A script as nodes and wires, as the visual editor shows it. It is made from the tree and can
+// become the tree again, so both views show the same script and neither knows more.
+//
+// A name that a wire leads to is not written down a second time. So a new name for a variable
+// is one change, and all places that use it follow.
+
+import read;
+import tree;
+import write;
+
+/// Where a value comes from: a node and one of its outputs, or what is written in the socket.
+public struct Socket
+{
+    public ?uint32 node = null;
+    public uint32 output = 0;
+    /// Whether the wire carries a name that the other node has, and not its result.
+    public bool isName = false;
+    public ?tree.Kind kind = null; ///< Of what is written here.
+    public string text = "";
+    public uint32 brackets = 0;
+    public List<string> before = []; ///< Comments, as for a node.
+    public string after = "";
+}
+
+public struct Box
+{
+    public uint32 id;
+    public tree.Kind kind;
+    public string text;
+    public List<string> words;
+    public List<Socket> inputs = [];
+    public List<string> before;
+    public string after;
+    public List<string> tail;
+    public bool hasGap;
+    public bool isBroken;
+    public uint32 brackets;
+}
+
+/// All nodes of a file. The first one is the file.
+public struct Graph
+{
+    public List<Box> boxes = [];
+
+    public ?usize find(uint32 id)
+    {
+        return boxes.findWhere((each) => each.id == id);
+    }
+}
+
+struct Known
+{
+    string name;
+    uint32 node;
+    uint32 output;
+}
+
+// ------------------------------------------------------------ from the tree
+
+public Graph graphOf(var tree.Node file)
+{
+    var next = highestId(file) + 1;
+    number(var file, var next);
+    var maker = Maker {};
+    maker.box(file);
+    return maker.graph;
+}
+
+uint32 highestId(tree.Node node)
+{
+    var result = node.id;
+    for (part in node.parts)
+    {
+        result = max(result, highestId(part));
+    }
+    return result;
+}
+
+/// Gives a number to everything that has none.
+void number(var tree.Node node, var uint32 next)
+{
+    if (node.id == 0)
+    {
+        node.id = next;
+        next += 1;
+    }
+    for (var part in node.parts)
+    {
+        number(var part, var next);
+    }
+}
+
+struct Maker
+{
+    Graph graph = Graph {};
+    List<Known> names = [];
+
+    void know(str name, uint32 node, usize output) var
+    {
+        names.add(Known { name = string(name), node = node, output = cast<uint32>(output) });
+    }
+
+    /// Makes the names that everything inside of this can use.
+    void knowInside(tree.Node node) var
+    {
+        for (part in node.parts)
+        {
+            switch (part.kind)
+            {
+                .Field, .Function, .Request, .Event, .Constant, .Object, .Data, .Enum => know(part.text, part.id, 0),
+                else =>
+                {
+                }
+            }
+        }
+    }
+
+    void box(tree.Node node) var
+    {
+        val before = names.length;
+        val place = graph.boxes.length;
+        graph.boxes.add(Box
+        {
+            id = node.id,
+            kind = node.kind,
+            text = node.text.clone(),
+            words = copyOf(node.words),
+            before = copyOf(node.before),
+            after = node.after.clone(),
+            tail = copyOf(node.tail),
+            hasGap = node.hasGap,
+            isBroken = node.isBroken,
+            brackets = node.brackets,
+        });
+        if (node.kind == .File || node.kind == .Object || node.kind == .State || node.kind == .Material || node.kind == .Effect ||
+            node.kind == .Pass)
+        {
+            knowInside(node);
+        }
+        if (node.kind == .Short)
+        {
+            for (i, word in node.words)
+            {
+                know(word, node.id, i);
+            }
+        }
+        for (i, part in node.parts)
+        {
+            if (node.kind == .For && i + 1 == node.parts.length)
+            {
+                for (k, word in node.words)
+                {
+                    know(word, node.id, k);
+                }
+            }
+            val made = socket(part);
+            graph.boxes[place].inputs.add(made);
+            switch (part.kind)
+            {
+                .Val, .Var, .Typed, .Parameter => know(part.text, part.id, 0),
+                .Pattern =>
+                {
+                    for (k, word in part.words)
+                    {
+                        know(word, part.id, k);
+                    }
+                }
+                else =>
+                {
+                }
+            }
+        }
+        names.shorten(before);
+    }
+
+    Socket socket(tree.Node node) var
+    {
+        switch (node.kind)
+        {
+            .Whole, .Number, .Text, .True, .False, .Null => return written(node),
+            .Name =>
+            {
+                for (i in 0..names.length)
+                {
+                    val known = &names[names.length - 1 - i];
+                    if (known.name == node.text)
+                    {
+                        var result = written(node);
+                        result.kind = null;
+                        result.text = "";
+                        result.node = known.node;
+                        result.output = known.output;
+                        result.isName = true;
+                        return result;
+                    }
+                }
+                return written(node);
+            }
+            else =>
+            {
+                box(node);
+                return Socket { node = node.id };
+            }
+        }
+    }
+}
+
+/// What stands in a socket itself.
+Socket written(tree.Node node)
+{
+    return Socket
+    {
+        kind = node.kind,
+        text = node.text.clone(),
+        brackets = node.brackets,
+        before = copyOf(node.before),
+        after = node.after.clone(),
+    };
+}
+
+List<string> copyOf([]string texts)
+{
+    var List<string> result = [];
+    for (text in texts)
+    {
+        result.add(text.clone());
+    }
+    return result;
+}
+
+// ------------------------------------------------------------ to the tree
+
+public tree.Node treeOf(Graph graph)
+{
+    return nodeOf(graph, 0);
+}
+
+tree.Node nodeOf(Graph graph, usize place)
+{
+    val box = &graph.boxes[place];
+    var node = tree.Node
+    {
+        kind = box.kind,
+        text = box.text.clone(),
+        id = box.id,
+        words = copyOf(box.words),
+        before = copyOf(box.before),
+        after = box.after.clone(),
+        tail = copyOf(box.tail),
+        hasGap = box.hasGap,
+        isBroken = box.isBroken,
+        brackets = box.brackets,
+    };
+    for (socket in box.inputs)
+    {
+        val kind = socket.kind;
+        if (kind != null)
+        {
+            node.parts.add(partOf(socket, kind, socket.text.clone()));
+            continue;
+        }
+        val from = graph.find(socket.node ?? panic("a socket is empty")) ?? panic("a wire leads nowhere");
+        if (!socket.isName)
+        {
+            node.parts.add(nodeOf(graph, from));
+            continue;
+        }
+        val source = &graph.boxes[from];
+        val name = if (source.kind == .For || source.kind == .Short || source.kind == .Pattern)
+            source.words[socket.output].clone() else source.text.clone();
+        node.parts.add(partOf(socket, .Name, name));
+    }
+    return node;
+}
+
+tree.Node partOf(Socket socket, tree.Kind kind, own string text)
+{
+    return tree.Node { kind = kind, text = text, brackets = socket.brackets, before = copyOf(socket.before), after = socket.after.clone() };
+}
+
+// ----------------------------------------------------- the same nodes again
+
+/// Gives the nodes of a changed script the numbers that they had before, so that they stay where
+/// they are in the editor, and only new ones need a place.
+public void keepNumbers(tree.Node old, var tree.Node new_)
+{
+    keepSame(old, var new_);
+    // What has moved into something new, such as a value that is now part of a formula.
+    var List<uint32> used = [];
+    collectIds(new_, var used);
+    keepMoved(old, used, var new_);
+}
+
+void collectIds(tree.Node node, var List<uint32> ids)
+{
+    ids.add(node.id);
+    for (part in node.parts)
+    {
+        collectIds(part, var ids);
+    }
+}
+
+void keepMoved(tree.Node old, []uint32 used, var tree.Node new_)
+{
+    if (!used.contains(old.id))
+    {
+        _ = giveNumber(var new_, old.id, printOf(old));
+    }
+    for (part in old.parts)
+    {
+        keepMoved(part, used, var new_);
+    }
+}
+
+/// Gives the number to the first node without one that has the same code.
+bool giveNumber(var tree.Node node, uint32 id, uint64 print)
+{
+    if (node.id == 0 && printOf(node) == print)
+    {
+        node.id = id;
+        return true;
+    }
+    for (var part in node.parts)
+    {
+        if (giveNumber(var part, id, print))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void keepSame(tree.Node old, var tree.Node new_)
+{
+    new_.id = old.id;
+    if (old.parts.isEmpty || new_.parts.isEmpty)
+    {
+        return;
+    }
+    // What is the same on both sides, as many as possible in the same order.
+    val rows = old.parts.length;
+    val columns = new_.parts.length;
+    var List<uint32> lengths = [];
+    for (_ in 0..(rows + 1) * (columns + 1))
+    {
+        lengths.add(0);
+    }
+    var List<uint64> oldPrints = [];
+    for (part in old.parts)
+    {
+        oldPrints.add(printOf(part));
+    }
+    var List<uint64> newPrints = [];
+    for (part in new_.parts)
+    {
+        newPrints.add(printOf(part));
+    }
+    for (r in 0..rows)
+    {
+        for (c in 0..columns)
+        {
+            val row = rows - 1 - r;
+            val column = columns - 1 - c;
+            val width = columns + 1;
+            lengths[row * width + column] = if (oldPrints[row] == newPrints[column]) lengths[(row + 1) * width + column + 1] + 1
+                else max(lengths[(row + 1) * width + column], lengths[row * width + column + 1]);
+        }
+    }
+    var usize row = 0;
+    var usize column = 0;
+    var usize firstRow = 0;
+    var usize firstColumn = 0;
+    while (row < rows && column < columns)
+    {
+        if (oldPrints[row] == newPrints[column])
+        {
+            keepBetween(old, firstRow, row, var new_, firstColumn, column);
+            keepSame(old.parts[row], var new_.parts[column]);
+            row += 1;
+            column += 1;
+            firstRow = row;
+            firstColumn = column;
+        }
+        else if (lengths[(row + 1) * (columns + 1) + column] >= lengths[row * (columns + 1) + column + 1])
+        {
+            row += 1;
+        }
+        else
+        {
+            column += 1;
+        }
+    }
+    keepBetween(old, firstRow, rows, var new_, firstColumn, columns);
+}
+
+/// Between two things that stayed the same, whatever is of the same kind has changed.
+void keepBetween(tree.Node old, usize firstRow, usize lastRow, var tree.Node new_, usize firstColumn, usize lastColumn)
+{
+    var row = firstRow;
+    for (column in firstColumn..lastColumn)
+    {
+        for (other in row..lastRow)
+        {
+            val isNamed = old.kind == .File || old.kind == .Object || old.kind == .State;
+            if (old.parts[other].kind == new_.parts[column].kind && (!isNamed || old.parts[other].text == new_.parts[column].text))
+            {
+                keepSame(old.parts[other], var new_.parts[column]);
+                row = other + 1;
+                break;
+            }
+        }
+    }
+}
+
+/// A number that is the same for the same code. Comments do not count.
+uint64 printOf(tree.Node node)
+{
+    var result = mixHash(cast<uint64>(node.kind), node.text.hash());
+    for (word in node.words)
+    {
+        result = mixHash(result, word.hash());
+    }
+    for (part in node.parts)
+    {
+        result = mixHash(result, printOf(part));
+    }
+    return mixHash(result, node.parts.length);
+}
+
+// ------------------------------------------------------------ changes in the editor
+
+/// What a change would do that nobody wants.
+public enum Refusal
+{
+    /// The text of the changed nodes would mean something else, for example because the new name
+    /// is already used there.
+    MeansSomethingElse,
+}
+
+/// Gives a variable, field or function another name, everywhere.
+public Refusal!void rename(var Graph graph, uint32 node, uint32 output, str name)
+{
+    val place = graph.find(node) ?? panic("there is no such node");
+    val hasWords = !graph.boxes[place].words.isEmpty && graph.boxes[place].kind != .Field && graph.boxes[place].kind != .Function;
+    val old = if (hasWords) graph.boxes[place].words[output].clone() else graph.boxes[place].text.clone();
+    if (hasWords)
+    {
+        graph.boxes[place].words[output] = string(name);
+    }
+    else
+    {
+        graph.boxes[place].text = string(name);
+    }
+    if (!isSound(graph))
+    {
+        if (hasWords)
+        {
+            graph.boxes[place].words[output] = old;
+        }
+        else
+        {
+            graph.boxes[place].text = old;
+        }
+        fail .MeansSomethingElse;
+    }
+}
+
+/// Writes a number or a text into a socket.
+public void setSocket(var Graph graph, uint32 node, usize input, tree.Kind kind, str text)
+{
+    val place = graph.find(node) ?? panic("there is no such node");
+    graph.boxes[place].inputs[input] = Socket { kind = kind, text = string(text) };
+}
+
+/// Takes a statement out of its block.
+public void removeStatement(var Graph graph, uint32 statement)
+{
+    for (var box in graph.boxes)
+    {
+        if (box.kind == .Block)
+        {
+            box.inputs.removeWhere((each) => each.node == statement && !each.isName);
+        }
+    }
+}
+
+/// Puts a new statement behind another one. Its names lead to what they mean there.
+public Refusal!uint32 insertStatement(var Graph graph, uint32 after, own tree.Node statement)
+{
+    var whole = treeOf(graph);
+    val id = highestId(whole) + 1;
+    var added = statement;
+    added.id = id;
+    if (!insertInto(var whole, after, added))
+    {
+        fail .MeansSomethingElse;
+    }
+    graph = graphOf(var whole);
+    return id;
+}
+
+bool insertInto(var tree.Node node, uint32 after, tree.Node statement)
+{
+    for (i in 0..node.parts.length)
+    {
+        if (node.kind == .Block && node.parts[i].id == after)
+        {
+            node.parts.insert(i + 1, cloneOf(statement));
+            return true;
+        }
+        if (insertInto(var node.parts[i], after, statement))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+public tree.Node cloneOf(tree.Node node)
+{
+    var result = tree.Node
+    {
+        kind = node.kind,
+        text = node.text.clone(),
+        line = node.line,
+        words = copyOf(node.words),
+        id = node.id,
+        before = copyOf(node.before),
+        after = node.after.clone(),
+        tail = copyOf(node.tail),
+        hasGap = node.hasGap,
+        isBroken = node.isBroken,
+        brackets = node.brackets,
+    };
+    for (part in node.parts)
+    {
+        result.parts.add(cloneOf(part));
+    }
+    return result;
+}
+
+/// Whether the text of these nodes, read again, gives the same nodes with the same wires.
+public bool isSound(Graph graph)
+{
+    var again = read.read(write.write(treeOf(graph))) catch (_) return false;
+    return shapeOf(graph) == shapeOf(graphOf(var again));
+}
+
+/// The nodes and wires as a text, without the numbers that the nodes happen to have.
+string shapeOf(Graph graph)
+{
+    var List<uint32> order = [];
+    collect(graph, 0, var order);
+    var string result = "";
+    for (id in order)
+    {
+        val box = &graph.boxes[graph.find(id) ?? 0];
+        result.append(string("{cast<uint32>(box.kind)} {box.text} {box.brackets}"));
+        for (word in box.words)
+        {
+            result.append(string(" {word}"));
+        }
+        for (socket in box.inputs)
+        {
+            val target = socket.node;
+            if (target == null)
+            {
+                result.append(string(" [{socket.text} {socket.brackets}]"));
+            }
+            else
+            {
+                val at = order.findWhere((each) => each == target) ?? order.length;
+                result.append(string(" ->{at}.{socket.output}"));
+            }
+        }
+        result.append("\n");
+    }
+    return result;
+}
+
+void collect(Graph graph, usize place, var List<uint32> order)
+{
+    order.add(graph.boxes[place].id);
+    for (socket in graph.boxes[place].inputs)
+    {
+        val target = socket.node;
+        if (target != null && !socket.isName)
+        {
+            collect(graph, graph.find(target) ?? panic("a wire leads nowhere"), var order);
+        }
+    }
+}

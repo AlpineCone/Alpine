@@ -1,0 +1,561 @@
+// Writes the text of a script from its tree, always in the same style.
+
+import tree;
+
+public string write(tree.Node file)
+{
+    var writer = Writer {};
+    for (i, part in file.parts)
+    {
+        val isGroup = part.kind != .Import && part.kind != .Constant;
+        writer.lineItem(part, i == 0, isGroup || part.hasGap);
+    }
+    for (comment in file.tail)
+    {
+        writer.line(comment);
+    }
+    return writer.text;
+}
+
+/// One value, as it stands in a line.
+public string writeValue(tree.Node value)
+{
+    var writer = Writer {};
+    writer.value(value, 0);
+    return writer.text;
+}
+
+struct Writer
+{
+    string text = "";
+    usize depth = 0;
+
+    void add(str more) var
+    {
+        text.append(more);
+    }
+
+    void indent() var
+    {
+        for (_ in 0..depth)
+        {
+            add("    ");
+        }
+    }
+
+    void line(str words) var
+    {
+        indent();
+        add(words);
+        add("\n");
+    }
+
+    /// A declaration, a field or a statement, with its comments.
+    void lineItem(tree.Node node, bool isFirst, bool hasGap) var
+    {
+        if (!isFirst && hasGap)
+        {
+            add("\n");
+        }
+        for (each in node.before)
+        {
+            line(each);
+        }
+        indent();
+        item(node);
+        comment(node);
+        add("\n");
+    }
+
+    void comment(tree.Node node) var
+    {
+        if (!node.after.isEmpty)
+        {
+            add(" ");
+            add(node.after);
+        }
+    }
+
+    void words(tree.Node node) var
+    {
+        for (word in node.words)
+        {
+            add(word);
+            add(" ");
+        }
+    }
+
+    void names([]string names) var
+    {
+        for (i, name in names)
+        {
+            add(if (i > 0) ", " else "");
+            add(name);
+        }
+    }
+
+    void item(tree.Node node) var
+    {
+        val parts = &node.parts;
+        switch (node.kind)
+        {
+            .Import =>
+            {
+                add("import ");
+                add(node.text);
+                if (!node.words.isEmpty)
+                {
+                    add(" as ");
+                    add(node.words[0]);
+                }
+                add(";");
+            }
+            .Object => group("object ", node),
+            .Data => group("data ", node),
+            .Enum => group("enum ", node),
+            .Material => group("material ", node),
+            .Effect => group("effect ", node),
+            .Pass => group("pass ", node),
+            .State => group("state ", node),
+            .Constant, .Val => assigned("val ", node, 0),
+            .Var => assigned("var ", node, 0),
+            .Typed =>
+            {
+                value(parts[0], 0);
+                assigned(" ", node, 1);
+            }
+            .Case =>
+            {
+                add(node.text);
+                if (!parts.isEmpty)
+                {
+                    parameters(*parts);
+                }
+                add(",");
+            }
+            .Field =>
+            {
+                words(node);
+                value(parts[0], 0);
+                if (parts.length > 1)
+                {
+                    assigned(" ", node, 1);
+                }
+                else
+                {
+                    add(" ");
+                    add(node.text);
+                    add(";");
+                }
+            }
+            .Function =>
+            {
+                words(node);
+                value(parts[0], 0);
+                add(" ");
+                add(node.text);
+                parameters((*parts)[1..parts.length - 1]);
+                block(parts[parts.length - 1]);
+            }
+            .Handler =>
+            {
+                add("on ");
+                add(node.text);
+                if (parts.length > 1)
+                {
+                    parameters((*parts)[..parts.length - 1]);
+                }
+                if (!node.words.isEmpty)
+                {
+                    add(" restart");
+                }
+                block(parts[parts.length - 1]);
+            }
+            .Event =>
+            {
+                add("event ");
+                add(node.text);
+                parameters(*parts);
+                add(";");
+            }
+            .Request =>
+            {
+                add("request ");
+                add(node.text);
+                parameters((*parts)[..parts.length - 1]);
+                block(parts[parts.length - 1]);
+            }
+            .Needs =>
+            {
+                add("needs ");
+                names(node.words);
+                add(";");
+            }
+            .If =>
+            {
+                add("if (");
+                value(parts[0], 0);
+                add(")");
+                block(parts[1]);
+                if (parts.length > 2)
+                {
+                    add("\n");
+                    indent();
+                    add("else");
+                    if (parts[2].kind == .If)
+                    {
+                        add(" ");
+                        item(parts[2]);
+                    }
+                    else
+                    {
+                        block(parts[2]);
+                    }
+                }
+            }
+            .For =>
+            {
+                add("for (");
+                names(node.words);
+                add(" in ");
+                value(parts[0], 1);
+                if (parts.length > 2)
+                {
+                    add("..");
+                    value(parts[1], 1);
+                }
+                add(")");
+                block(parts[parts.length - 1]);
+            }
+            .While, .Every =>
+            {
+                add(if (node.kind == .While) "while (" else "every (");
+                value(parts[0], 0);
+                add(")");
+                block(parts[1]);
+            }
+            .Switch =>
+            {
+                add("switch (");
+                value(parts[0], 0);
+                add(")\n");
+                braces((*parts)[1..], node.tail);
+            }
+            .Branch =>
+            {
+                for (i, pattern in (*parts)[..parts.length - 1])
+                {
+                    add(if (i > 0) ", " else "");
+                    value(pattern, 0);
+                }
+                add(if (parts.length == 1) "else =>" else " =>");
+                val action = &parts[parts.length - 1];
+                if (action.kind == .Block)
+                {
+                    block(*action);
+                }
+                else
+                {
+                    add(" ");
+                    item(*action);
+                }
+            }
+            .Assignment =>
+            {
+                value(parts[0], 0);
+                add(" ");
+                add(node.text);
+                add(" ");
+                value(parts[1], 0);
+                add(";");
+            }
+            .Do => single("", node),
+            .Wait => single("wait ", node),
+            .WaitUntil => single("wait until ", node),
+            .WaitFor => single("wait for ", node),
+            .Return => single(if (parts.isEmpty) "return" else "return ", node),
+            .Break => add("break;"),
+            .Continue => add("continue;"),
+            .Discard => add("discard;"),
+            .Become =>
+            {
+                add("become ");
+                add(node.text);
+                add(";");
+            }
+            else => value(node, 0),
+        }
+    }
+
+    /// A name, and the value that it gets.
+    void assigned(str start, tree.Node node, usize part) var
+    {
+        add(start);
+        add(node.text);
+        add(" = ");
+        value(node.parts[part], 0);
+        add(";");
+    }
+
+    void single(str start, tree.Node node) var
+    {
+        add(start);
+        if (!node.parts.isEmpty)
+        {
+            value(node.parts[0], 0);
+        }
+        add(";");
+    }
+
+    void group(str start, tree.Node node) var
+    {
+        add(start);
+        add(node.text);
+        add("\n");
+        braces(node.parts, node.tail);
+    }
+
+    void block(tree.Node node) var
+    {
+        add("\n");
+        braces(node.parts, node.tail);
+    }
+
+    void braces([]tree.Node parts, []string tail) var
+    {
+        line("{{");
+        depth += 1;
+        for (i, part in parts)
+        {
+            lineItem(part, i == 0, part.hasGap);
+        }
+        for (each in tail)
+        {
+            line(each);
+        }
+        depth -= 1;
+        indent();
+        add("}}");
+    }
+
+    void parameters([]tree.Node parts) var
+    {
+        add("(");
+        for (i, part in parts)
+        {
+            add(if (i > 0) ", " else "");
+            value(part.parts[0], 0);
+            add(" ");
+            add(part.text);
+            if (part.parts.length > 1)
+            {
+                add(" = ");
+                value(part.parts[1], 0);
+            }
+        }
+        add(")");
+    }
+
+    // ----------------------------------------------------------------- values
+
+    /// A value where one is needed that binds at least as much as this level.
+    void value(tree.Node node, int32 level) var
+    {
+        val brackets = max(node.brackets, if (tree.levelOf(node) < level) cast<uint32>(1) else 0);
+        for (_ in 0..brackets)
+        {
+            add("(");
+        }
+        plain(node);
+        for (_ in 0..brackets)
+        {
+            add(")");
+        }
+    }
+
+    void plain(tree.Node node) var
+    {
+        val parts = &node.parts;
+        switch (node.kind)
+        {
+            .Maybe =>
+            {
+                add("?");
+                value(parts[0], 0);
+            }
+            .Type =>
+            {
+                add(node.text);
+                if (!parts.isEmpty)
+                {
+                    add("<");
+                    row(*parts);
+                    add(">");
+                }
+            }
+            .Text =>
+            {
+                add("\"");
+                add(node.text);
+                add("\"");
+            }
+            .Format =>
+            {
+                add("\"");
+                for (i, part in *parts)
+                {
+                    if (i % 2 == 0)
+                    {
+                        add(part.text);
+                    }
+                    else
+                    {
+                        add("{{");
+                        value(part, 0);
+                        add("}}");
+                    }
+                }
+                add("\"");
+            }
+            .True => add("true"),
+            .False => add("false"),
+            .Null => add("null"),
+            .Dot =>
+            {
+                add(".");
+                add(node.text);
+            }
+            .Pattern =>
+            {
+                add(".");
+                add(node.text);
+                if (!node.words.isEmpty)
+                {
+                    add("(");
+                    names(node.words);
+                    add(")");
+                }
+            }
+            .Member, .MaybeMember =>
+            {
+                value(parts[0], 8);
+                add(if (node.kind == .Member) "." else "?.");
+                add(node.text);
+            }
+            .Call =>
+            {
+                value(parts[0], 8);
+                bracketed("(", (*parts)[1..], ")", node);
+            }
+            .Item =>
+            {
+                value(parts[0], 8);
+                add("[");
+                value(parts[1], 0);
+                add("]");
+            }
+            .New =>
+            {
+                add(node.text);
+                bracketed(" {{", *parts, "}}", node);
+            }
+            .List => bracketed("[", *parts, "]", node),
+            .Setting, .Named =>
+            {
+                add(node.text);
+                add(if (node.kind == .Setting) " = " else ": ");
+                value(parts[0], 0);
+            }
+            .Unary =>
+            {
+                add(node.text);
+                value(parts[0], 7);
+            }
+            .Exists =>
+            {
+                value(parts[0], 5);
+                add(" exists");
+            }
+            .Binary =>
+            {
+                val level = tree.levelOfSign(node.text);
+                // Of two comparisons, neither can go without parentheses.
+                value(parts[0], if (level == 4) 5 else level);
+                add(" ");
+                add(node.text);
+                add(" ");
+                value(parts[1], level + 1);
+            }
+            .Choice =>
+            {
+                add("if (");
+                value(parts[0], 0);
+                add(") ");
+                value(parts[1], 0);
+                add(" else ");
+                value(parts[2], 0);
+            }
+            .Short =>
+            {
+                if (node.words.length == 1)
+                {
+                    add(node.words[0]);
+                }
+                else
+                {
+                    add("(");
+                    names(node.words);
+                    add(")");
+                }
+                add(" => ");
+                value(parts[0], 0);
+            }
+            else => add(node.text),
+        }
+    }
+
+    void row([]tree.Node parts) var
+    {
+        for (i, part in parts)
+        {
+            add(if (i > 0) ", " else "");
+            value(part, 0);
+        }
+    }
+
+    /// Items between brackets, in one line or in a line for each.
+    void bracketed(str start, []tree.Node parts, str end, tree.Node owner) var
+    {
+        add(start);
+        if (!owner.isBroken)
+        {
+            val hasSpace = owner.kind == .New && !parts.isEmpty;
+            add(if (hasSpace) " " else "");
+            row(parts);
+            add(if (hasSpace) " " else "");
+            add(end);
+            return;
+        }
+        add("\n");
+        depth += 1;
+        for (part in parts)
+        {
+            for (each in part.before)
+            {
+                line(each);
+            }
+            indent();
+            value(part, 0);
+            add(",");
+            comment(part);
+            add("\n");
+        }
+        for (each in owner.tail)
+        {
+            line(each);
+        }
+        depth -= 1;
+        indent();
+        add(end);
+    }
+}

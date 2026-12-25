@@ -1,0 +1,33 @@
+// Game 9, Snowball Duel
+object Fighter
+{
+    needs Body;
+    shared int health = 3;
+    shared string nickname;
+    hidden float cooldown = 0;
+
+    on update
+    {
+        body.velocity = input.stick("move") * 5;
+        cooldown = max(0, cooldown - step);
+        if (input.pressed("throw") && cooldown == 0)
+        {
+            cooldown = 0.4;
+            throwBall(input.stick("aim"));
+        }
+    }
+
+    request throwBall(Vector2 direction)
+    {
+        val ball = spawn("snowball.scene", position + direction);
+        ball.body.velocity = direction.normalized() * 14;
+    }
+
+    on hit(Snowball ball) restart
+    {
+        health -= 1;
+        sprite.color = if (health > 0) colors.red else colors.gray;
+        wait 0.2;
+        sprite.color = colors.white;
+    }
+}

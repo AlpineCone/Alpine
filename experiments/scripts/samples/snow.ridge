@@ -1,0 +1,36 @@
+// Game 11, Downhill
+material Snow
+{
+    Color tint = "#EEF4FF";
+    float sparkle = 0.4;
+    Texture tracks;
+
+    Surface surface(Point point)
+    {
+        val depth = tracks.at(point.uv).r;
+        val glitter = noise(point.world * 40) > 0.97;
+        return Surface
+        {
+            color = mix(tint, tint * 0.7, depth),
+            roughness = 0.6 + depth * 0.2,
+            glow = if (glitter) sparkle * sun.at(point) else 0,
+        };
+    }
+}
+
+effect Powder
+{
+    int count = 4000;
+    float life = 1.2;
+
+    on spawn
+    {
+        velocity = randomDirection() * 3 + up * 2;
+    }
+
+    on update
+    {
+        velocity += wind.at(position) * step;
+        size = 0.05 * (1 - age / life);
+    }
+}

@@ -1,0 +1,18 @@
+import graph;
+import read;
+import std.console;
+import std.files;
+import write;
+!void main([]string arguments)
+{
+    var tree_ = read.read(try files.readText(arguments[0])) catch (error)
+    {
+        console.printErrorLine("{arguments[0]}: {error.describe()}");
+        return;
+    };
+    console.print("{write.write(tree_)}");
+    if (arguments.length > 1)
+    {
+        console.print("{write.write(graph.treeOf(graph.graphOf(var tree_)))}");
+    }
+}
