@@ -1,0 +1,275 @@
+// Runs the systems of a game, at the same time where they do not touch the same components.
+
+import storage;
+import workers;
+
+/// What a system gets besides the components.
+public struct Step
+{
+    public float32 seconds;
+    raw *var List<Order> orders;
+
+    /// Removes an object when the systems that run right now are done.
+    public void remove(storage.ObjectId object)
+    {
+        val list = orders;
+        unsafe list.add(own (var world) => { world.remove(object); });
+    }
+
+    /// Makes something, or changes more than one object, when they are done.
+    public void later(@sendable own void(var storage.World) work)
+    {
+        val list = orders;
+        unsafe list.add(work);
+    }
+}
+
+type Order = own void(var storage.World);
+
+struct System
+{
+    string name;
+    List<usize> kinds; ///< The changed ones come first.
+    usize changedCount;
+    own void(var storage.Table, usize, usize, Step) run;
+    usize stage;
+
+    bool changes(usize kind)
+    {
+        return kinds[..changedCount].contains(kind);
+    }
+
+    /// Whether the two cannot run at the same time.
+    bool collidesWith(System other)
+    {
+        for (i, kind in kinds)
+        {
+            if (other.changes(kind) || (i < changedCount && other.kinds.contains(kind)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// Some rows of a table for one system.
+struct Block
+{
+    raw *var System system;
+    raw *var storage.Table table;
+    usize first;
+    usize end;
+    List<Order> orders = [];
+}
+
+struct Blocks : unsafe Sendable
+{
+    raw *var Block first;
+}
+
+public struct Schedule
+{
+    List<System> systems = [];
+
+    public void add<A : Sendable>(own string name, @shared own void(Step, A) work) var
+    {
+        insert(name, [storage.kindOf<A>()], 0, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, storage.Nothing, storage.Nothing, storage.Nothing>(first, end, (a, _, _, _) => { unsafe work(step, *a); });
+        });
+    }
+
+    public void add<A : Sendable>(own string name, @shared own void(Step, var A) work) var
+    {
+        insert(name, [storage.kindOf<A>()], 1, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, storage.Nothing, storage.Nothing, storage.Nothing>(first, end, (a, _, _, _) => { unsafe work(step, var *a); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable>(own string name, @shared own void(Step, A, B) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>()], 0, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, storage.Nothing, storage.Nothing>(first, end, (a, b, _, _) => { unsafe work(step, *a, *b); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable>(own string name, @shared own void(Step, var A, B) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>()], 1, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, storage.Nothing, storage.Nothing>(first, end, (a, b, _, _) => { unsafe work(step, var *a, *b); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable>(own string name, @shared own void(Step, var A, var B) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>()], 2, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, storage.Nothing, storage.Nothing>(first, end, (a, b, _, _) => { unsafe work(step, var *a, var *b); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable>(own string name, @shared own void(Step, A, B, C) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>()], 0, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, storage.Nothing>(first, end, (a, b, c, _) => { unsafe work(step, *a, *b, *c); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable>(own string name, @shared own void(Step, var A, B, C) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>()], 1, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, storage.Nothing>(first, end, (a, b, c, _) => { unsafe work(step, var *a, *b, *c); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable>(own string name, @shared own void(Step, var A, var B, C) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>()], 2, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, storage.Nothing>(first, end, (a, b, c, _) => { unsafe work(step, var *a, var *b, *c); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable>(own string name, @shared own void(Step, var A, var B, var C) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>()], 3, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, storage.Nothing>(first, end, (a, b, c, _) => { unsafe work(step, var *a, var *b, var *c); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(own string name, @shared own void(Step, A, B, C, D) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>(), storage.kindOf<D>()], 0, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, D>(first, end, (a, b, c, d) => { unsafe work(step, *a, *b, *c, *d); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(own string name, @shared own void(Step, var A, B, C, D) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>(), storage.kindOf<D>()], 1, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, D>(first, end, (a, b, c, d) => { unsafe work(step, var *a, *b, *c, *d); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(own string name, @shared own void(Step, var A, var B, C, D) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>(), storage.kindOf<D>()], 2, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, D>(first, end, (a, b, c, d) => { unsafe work(step, var *a, var *b, *c, *d); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(own string name, @shared own void(Step, var A, var B, var C, D) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>(), storage.kindOf<D>()], 3, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, D>(first, end, (a, b, c, d) => { unsafe work(step, var *a, var *b, var *c, *d); });
+        });
+    }
+
+    public void add<A : Sendable, B : Sendable, C : Sendable, D : Sendable>(own string name, @shared own void(Step, var A, var B, var C, var D) work) var
+    {
+        insert(name, [storage.kindOf<A>(), storage.kindOf<B>(), storage.kindOf<C>(), storage.kindOf<D>()], 4, own (var table, first, end, step) =>
+        {
+            unsafe table.walk<A, B, C, D>(first, end, (a, b, c, d) => { unsafe work(step, var *a, var *b, var *c, var *d); });
+        });
+    }
+
+    void insert(own string name, own List<usize> kinds, usize changedCount, own void(var storage.Table, usize, usize, Step) run) var
+    {
+        storage.requireDifferent(kinds);
+        var system = System { name = name, kinds = kinds, changedCount = changedCount, run = run, stage = 0 };
+        for (earlier in systems)
+        {
+            if (system.collidesWith(earlier))
+            {
+                system.stage = max(system.stage, earlier.stage + 1);
+            }
+        }
+        systems.add(system);
+    }
+
+    /// The names of the systems that run together, in one text per stage.
+    public List<string> plan()
+    {
+        var List<string> result = [];
+        for (system in systems)
+        {
+            while (result.length <= system.stage)
+            {
+                result.add("");
+            }
+            if (!result[system.stage].isEmpty)
+            {
+                result[system.stage].append(", ");
+            }
+            result[system.stage].append(system.name);
+        }
+        return result;
+    }
+
+    /// Runs all systems once.
+    public void run(var storage.World world, var workers.Workers team, float32 seconds) var
+    {
+        comptime val rowsPerBlock = cast<usize>(4096);
+        var usize stage = 0;
+        while (true)
+        {
+            var isEnd = true;
+            var List<Block> blocks = [];
+            for (var system in systems)
+            {
+                if (system.stage != stage)
+                {
+                    continue;
+                }
+                isEnd = false;
+                for (var table in world.tables)
+                {
+                    var usize first = 0;
+                    while (first < table.objects.length)
+                    {
+                        val end = min(first + rowsPerBlock, table.objects.length);
+                        blocks.add(Block { system = &var system, table = &var *table, first = first, end = end });
+                        first = end;
+                    }
+                }
+            }
+            if (isEnd)
+            {
+                return;
+            }
+            // No two blocks touch the same component, so they can be changed at the same time.
+            val all = Blocks { first = unsafe (&var blocks[..]).pointer };
+            team.forEachIndex(blocks.length, (index) =>
+            {
+                unsafe
+                {
+                    val block = &var *offset(all.first, cast<isize>(index));
+                    val step = Step { seconds = seconds, orders = &var block.orders };
+                    val system = block.system;
+                    val table = block.table;
+                    system.run(var *table, block.first, block.end, step);
+                }
+            });
+            // In the order of the blocks, so the result does not depend on the threads.
+            for (var block in blocks)
+            {
+                for (var order in block.orders)
+                {
+                    order(var world);
+                }
+            }
+            stage += 1;
+        }
+    }
+}

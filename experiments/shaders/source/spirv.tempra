@@ -1,0 +1,944 @@
+// Writes a shader as SPIR-V, the format that Vulkan reads. It is a list of numbers, where each
+// instruction begins with its length and its kind.
+
+import program;
+
+enum Storage : uint32
+{
+    UniformConstant = 0,
+    Input = 1,
+    Uniform = 2,
+    Output = 3,
+    Function = 7,
+}
+
+/// The instructions that are needed, by their names in the standard without `Op`.
+enum Code : uint32
+{
+    ExtInstImport = 11,
+    ExtInst = 12,
+    MemoryModel = 14,
+    EntryPoint = 15,
+    ExecutionMode = 16,
+    Capability = 17,
+    TypeVoid = 19,
+    TypeBool = 20,
+    TypeInt = 21,
+    TypeFloat = 22,
+    TypeVector = 23,
+    TypeMatrix = 24,
+    TypeImage = 25,
+    TypeSampler = 26,
+    TypeSampledImage = 27,
+    TypeStruct = 30,
+    TypePointer = 32,
+    TypeFunction = 33,
+    ConstantTrue = 41,
+    ConstantFalse = 42,
+    Constant = 43,
+    Function = 54,
+    FunctionParameter = 55,
+    FunctionEnd = 56,
+    FunctionCall = 57,
+    Variable = 59,
+    Load = 61,
+    Store = 62,
+    AccessChain = 65,
+    Decorate = 71,
+    MemberDecorate = 72,
+    VectorShuffle = 79,
+    CompositeConstruct = 80,
+    CompositeExtract = 81,
+    SampledImage = 86,
+    ImageSampleImplicitLod = 87,
+    ConvertFToS = 110,
+    ConvertSToF = 111,
+    ConvertUToF = 112,
+    SNegate = 126,
+    FNegate = 127,
+    IAdd = 128,
+    FAdd = 129,
+    ISub = 130,
+    FSub = 131,
+    IMul = 132,
+    FMul = 133,
+    SDiv = 135,
+    FDiv = 136,
+    SRem = 138,
+    FRem = 140,
+    MatrixTimesVector = 145,
+    Dot = 148,
+    LogicalEqual = 164,
+    LogicalNotEqual = 165,
+    LogicalOr = 166,
+    LogicalAnd = 167,
+    LogicalNot = 168,
+    Select = 169,
+    IEqual = 170,
+    INotEqual = 171,
+    SGreaterThan = 173,
+    SGreaterThanEqual = 175,
+    SLessThan = 177,
+    SLessThanEqual = 179,
+    FOrdEqual = 180,
+    FUnordNotEqual = 183,
+    FOrdLessThan = 184,
+    FOrdGreaterThan = 186,
+    FOrdLessThanEqual = 188,
+    FOrdGreaterThanEqual = 190,
+    ShiftRightLogical = 194,
+    BitwiseXor = 198,
+    LoopMerge = 246,
+    SelectionMerge = 247,
+    Label = 248,
+    Branch = 249,
+    BranchConditional = 250,
+    Kill = 252,
+    ReturnValue = 254,
+    Return = 253,
+    Unreachable = 255,
+}
+
+/// Where a loop goes on, and where it ends.
+struct Loop
+{
+    uint32 next;
+    uint32 end;
+}
+
+struct Place
+{
+    uint32 id;
+    bool isVariable;
+}
+
+/// What has been written so far.
+struct Output
+{
+    uint32 last = 0; ///< The highest number that something has.
+    Map<string, uint32> made = Map<string, uint32>(); ///< Types and constants, which must not be there twice.
+    List<uint32> marks = [];
+    List<uint32> globals = [];
+    List<uint32> functions = [];
+
+    // Of the function that is being written
+    List<uint32> variables = [];
+    List<uint32> body = [];
+    List<Place> locals = [];
+    List<Loop> loops = [];
+    bool isOpen = true; ///< Whether something can follow.
+
+    uint32 newId() var
+    {
+        last += 1;
+        return last;
+    }
+
+    /// An instruction in the function.
+    void add(Code code, []uint32 words) var
+    {
+        put(var body, code, words);
+    }
+
+    /// One with a result.
+    uint32 make(Code code, uint32 form, []uint32 words) var
+    {
+        val id = newId();
+        body.add(cast<uint32>(words.length + 3) << 16 | cast<uint32>(code));
+        body.add(form);
+        body.add(id);
+        body.addAll(words);
+        return id;
+    }
+
+    /// A type, which is made only once.
+    uint32 type_(Code code, []uint32 words) var
+    {
+        return once(code, 0, words);
+    }
+
+    /// A type or a constant. Only a constant has a type of its own.
+    uint32 once(Code code, uint32 form, []uint32 words) var
+    {
+        var string key = "{cast<uint32>(code)} {form}";
+        for (word in words)
+        {
+            key.append(" ");
+            key.append(string("{word}"));
+        }
+        val known = made.get(key);
+        if (known != null)
+        {
+            return *known;
+        }
+        val id = newId();
+        globals.add(cast<uint32>(words.length + (if (form != 0) 3 else 2)) << 16 | cast<uint32>(code));
+        if (form != 0)
+        {
+            globals.add(form);
+        }
+        globals.add(id);
+        globals.addAll(words);
+        made.set(key, id);
+        return id;
+    }
+
+    uint32 float() var
+    {
+        return type_(.TypeFloat, [32]);
+    }
+
+    uint32 int() var
+    {
+        return type_(.TypeInt, [32, 1]);
+    }
+
+    uint32 bool_() var
+    {
+        return type_(.TypeBool, []);
+    }
+
+    uint32 vectorOf(usize length) var
+    {
+        val item = float();
+        return if (length == 1) item else type_(.TypeVector, [item, cast<uint32>(length)]);
+    }
+
+    uint32 matrix() var
+    {
+        val column = vectorOf(4);
+        return type_(.TypeMatrix, [column, 4]);
+    }
+
+    uint32 pointer(Storage storage, uint32 target) var
+    {
+        return type_(.TypePointer, [cast<uint32>(storage), target]);
+    }
+
+    uint32 whole(int32 number) var
+    {
+        val form = int();
+        return once(.Constant, form, [unsafe bitCast<uint32>(number)]);
+    }
+
+    uint32 number(float32 number) var
+    {
+        val form = float();
+        return once(.Constant, form, [unsafe bitCast<uint32>(number)]);
+    }
+
+    uint32 truth(bool isTrue) var
+    {
+        val form = bool_();
+        return once(if (isTrue) Code.ConstantTrue else Code.ConstantFalse, form, []);
+    }
+
+    uint32 global(uint32 target, Storage storage) var
+    {
+        val form = pointer(storage, target);
+        val id = newId();
+        put(var globals, .Variable, [form, id, cast<uint32>(storage)]);
+        return id;
+    }
+
+    uint32 local(uint32 target) var
+    {
+        val form = pointer(.Function, target);
+        val id = newId();
+        put(var variables, .Variable, [form, id, cast<uint32>(Storage.Function)]);
+        return id;
+    }
+
+    void mark(uint32 target, []uint32 words) var
+    {
+        marks.add(cast<uint32>(words.length + 2) << 16 | cast<uint32>(Code.Decorate));
+        marks.add(target);
+        marks.addAll(words);
+    }
+
+    void markMember(uint32 target, usize member, []uint32 words) var
+    {
+        marks.add(cast<uint32>(words.length + 3) << 16 | cast<uint32>(Code.MemberDecorate));
+        marks.add(target);
+        marks.add(cast<uint32>(member));
+        marks.addAll(words);
+    }
+
+    /// Goes to another place, unless this one has ended already.
+    void goTo(uint32 label) var
+    {
+        if (isOpen)
+        {
+            add(.Branch, [label]);
+        }
+        isOpen = false;
+    }
+
+    void begin(uint32 label) var
+    {
+        add(.Label, [label]);
+        isOpen = true;
+    }
+
+    /// Ends the block with something else than a jump.
+    void end(Code code, []uint32 words) var
+    {
+        add(code, words);
+        isOpen = false;
+    }
+
+    /// Starts a function. Its parameters come next.
+    void startFunction(uint32 id, uint32 result, []uint32 parameters) var
+    {
+        var List<uint32> words = [result];
+        words.addAll(parameters);
+        val form = type_(.TypeFunction, words);
+        put(var functions, .Function, [result, id, 0, form]);
+        variables.clear();
+        body.clear();
+        locals.clear();
+    }
+
+    void endFunction() var
+    {
+        if (isOpen)
+        {
+            end(.Unreachable, []);
+        }
+        put(var functions, .Label, [newId()]);
+        functions.addAll(variables);
+        functions.addAll(body);
+        put(var functions, .FunctionEnd, []);
+    }
+}
+
+void put(var List<uint32> place, Code code, []uint32 words)
+{
+    place.add(cast<uint32>(words.length + 1) << 16 | cast<uint32>(code));
+    place.addAll(words);
+}
+
+/// A name in the way that SPIR-V stores it: four bytes in each number, and a 0 at the end.
+void addText(var List<uint32> words, str text)
+{
+    for (i in 0..text.length / 4 + 1)
+    {
+        var uint32 word = 0;
+        for (k in 0..cast<usize>(4))
+        {
+            if (i * 4 + k < text.length)
+            {
+                word |= cast<uint32>(text[i * 4 + k]) << cast<uint32>(k * 8);
+            }
+        }
+        words.add(word);
+    }
+}
+
+/// The numbers of the file.
+public List<uint32> vulkanCode(program.Program shader)
+{
+    var output = Output {};
+    val sine = output.newId();
+    val writer = prepare(&shader, var output, sine);
+    for (i, function in shader.functions)
+    {
+        writer.function(var output, i, function);
+    }
+    val corner = writer.cornerStage(var output);
+    val pixel = writer.pixelStage(var output);
+    var List<uint32> result = [0x0723_0203, 0x0001_0300, 0, output.last + 1, 0];
+    put(var result, .Capability, [1]);
+    var List<uint32> words = [sine];
+    addText(var words, "GLSL.std.450");
+    put(var result, .ExtInstImport, words);
+    put(var result, .MemoryModel, [0, 1]);
+    for (i, stage in [&corner, &pixel])
+    {
+        words = [if (i == 0) 0 else 4, stage.id];
+        addText(var words, if (i == 0) "corner" else "pixel");
+        words.addAll(stage.places);
+        put(var result, .EntryPoint, words);
+    }
+    put(var result, .ExecutionMode, [pixel.id, 7]);
+    result.addAll(output.marks);
+    result.addAll(output.globals);
+    result.addAll(output.functions);
+    return result;
+}
+
+struct Stage
+{
+    uint32 id;
+    List<uint32> places = []; ///< Where its values come from and go to.
+}
+
+Writer prepare(*program.Program shader, var Output output, uint32 library) from shader
+{
+    var writer = Writer { shader = shader, library = library };
+    for (data in shader.data)
+    {
+        // Not `type_`, because two of them can have the same fields.
+        var List<uint32> words = [0];
+        for (field in data.fields)
+        {
+            words.add(writer.typeOf(var output, field.form));
+        }
+        words[0] = output.newId();
+        put(var output.globals, .TypeStruct, words);
+        writer.data.add(words[0]);
+    }
+    for (i, block in shader.blocks)
+    {
+        var List<uint32> words = [0];
+        for (field in block.fields)
+        {
+            words.add(writer.typeOf(var output, field.form));
+        }
+        val id = output.newId();
+        words[0] = id;
+        put(var output.globals, .TypeStruct, words);
+        output.mark(id, [2]); // Block
+        for (k, field in block.fields)
+        {
+            output.markMember(id, k, [35, cast<uint32>(block.offsets[k])]); // Offset
+            if (field.form == .Matrix)
+            {
+                output.markMember(id, k, [5]); // ColMajor
+                output.markMember(id, k, [7, 16]); // MatrixStride
+            }
+        }
+        writer.blocks.add(resource(var output, id, .Uniform, i));
+    }
+    val sampler = output.type_(.TypeSampler, []);
+    writer.sampler = resource(var output, sampler, .UniformConstant, shader.blocks.length);
+    for (i, _ in shader.textures)
+    {
+        val image = imageOf(var output);
+        writer.textures.add(resource(var output, image, .UniformConstant, shader.blocks.length + 1 + i));
+    }
+    for (_ in shader.functions)
+    {
+        writer.functions.add(output.newId());
+    }
+    return writer;
+}
+
+uint32 imageOf(var Output output)
+{
+    val item = output.float();
+    return output.type_(.TypeImage, [item, 1, 0, 0, 0, 1, 0]);
+}
+
+/// Something that the program gives to the shader, with its number.
+uint32 resource(var Output output, uint32 target, Storage storage, usize number)
+{
+    val id = output.global(target, storage);
+    output.mark(id, [34, 0]); // DescriptorSet
+    output.mark(id, [33, cast<uint32>(number)]); // Binding
+    return id;
+}
+
+ref struct Writer
+{
+    *program.Program shader;
+    uint32 library; ///< Of functions such as `sin`.
+    List<uint32> data = []; ///< The types.
+    List<uint32> blocks = [];
+    List<uint32> textures = [];
+    List<uint32> functions = [];
+    uint32 sampler = 0;
+
+    uint32 typeOf(var Output output, program.Form form)
+    {
+        return switch (form)
+        {
+            .Nothing, .Texture => output.type_(.TypeVoid, []),
+            .Bool => output.bool_(),
+            .Int => output.int(),
+            .Float, .Vector2, .Vector3, .Vector4, .Color => output.vectorOf(program.lengthOf(form)),
+            .Matrix => output.matrix(),
+            .Data(index) => data[index],
+        };
+    }
+
+    // -------------------------------------------------------------- functions
+
+    void function(var Output output, usize index, program.Function function)
+    {
+        val result = typeOf(var output, function.result);
+        var List<uint32> parameters = [];
+        for (i in 0..function.parameterCount)
+        {
+            parameters.add(typeOf(var output, function.locals[i].form));
+        }
+        output.startFunction(functions[index], result, parameters);
+        for (form in parameters)
+        {
+            val id = output.newId();
+            put(var output.functions, .FunctionParameter, [form, id]);
+            output.locals.add(Place { id = id, isVariable = false });
+        }
+        for (_ in function.parameterCount..function.locals.length)
+        {
+            output.locals.add(Place { id = 0, isVariable = false });
+        }
+        output.isOpen = true;
+        steps(var output, &function, function.body);
+        output.endFunction();
+    }
+
+    /// Calls the function for the corners, and hands over what it returns.
+    Stage cornerStage(var Output output)
+    {
+        val corner = &shader.functions[shader.corner];
+        val nothing = output.type_(.TypeVoid, []);
+        val int = output.int();
+        var stage = Stage { id = output.newId() };
+        val number = output.global(int, .Input);
+        output.mark(number, [11, 42]); // The number of the corner
+        stage.places.add(number);
+        output.startFunction(stage.id, nothing, []);
+        output.isOpen = true;
+        val index = output.make(.Load, int, [number]);
+        val form = typeOf(var output, corner.result);
+        val point = output.make(.FunctionCall, form, [functions[shader.corner], index]);
+        for (i, field in pointData().fields)
+        {
+            val each = typeOf(var output, field.form);
+            val place = output.global(each, .Output);
+            markPlace(var output, place, i, 0);
+            stage.places.add(place);
+            val value = output.make(.CompositeExtract, each, [point, cast<uint32>(i)]);
+            output.add(.Store, [place, value]);
+        }
+        output.end(.Return, []);
+        output.endFunction();
+        return stage;
+    }
+
+    Stage pixelStage(var Output output)
+    {
+        val nothing = output.type_(.TypeVoid, []);
+        val four = output.vectorOf(4);
+        var stage = Stage { id = output.newId() };
+        output.startFunction(stage.id, nothing, []);
+        output.isOpen = true;
+        var List<uint32> values = [];
+        for (i, field in pointData().fields)
+        {
+            val each = typeOf(var output, field.form);
+            val place = output.global(each, .Input);
+            markPlace(var output, place, i, 15);
+            stage.places.add(place);
+            values.add(output.make(.Load, each, [place]));
+        }
+        val point = output.make(.CompositeConstruct, typeOf(var output, shader.functions[shader.corner].result), values);
+        val color = output.make(.FunctionCall, four, [functions[shader.pixel], point]);
+        val target = output.global(four, .Output);
+        output.mark(target, [30, 0]);
+        stage.places.add(target);
+        output.add(.Store, [target, color]);
+        output.end(.Return, []);
+        output.endFunction();
+        return stage;
+    }
+
+    *program.Data pointData()
+    {
+        return switch (shader.functions[shader.corner].result)
+        {
+            .Data(index) => &shader.data[index],
+            else => panic("a corner is data"),
+        };
+    }
+
+    /// Says which value goes from corners to pixels here.
+    void markPlace(var Output output, uint32 place, usize field, uint32 screen)
+    {
+        var uint32 number = 0;
+        for (i, each in pointData().fields)
+        {
+            if (i == field)
+            {
+                val isScreen = each.name == "screen";
+                output.mark(place, [if (isScreen) 11 else 30, if (isScreen) screen else number]);
+                return;
+            }
+            number += if (each.name == "screen") 0 else 1;
+        }
+    }
+
+    // ------------------------------------------------------------- statements
+
+    void steps(var Output output, *program.Function function, []program.Step body)
+    {
+        for (step in body)
+        {
+            if (output.isOpen)
+            {
+                one(var output, function, step);
+            }
+        }
+    }
+
+    void one(var Output output, *program.Function function, program.Step step)
+    {
+        switch (step)
+        {
+            .Declare(local, value) =>
+            {
+                val id = idOf(var output, value);
+                if (function.locals[local].canChange)
+                {
+                    val place = output.local(typeOf(var output, value.form));
+                    output.add(.Store, [place, id]);
+                    output.locals[local] = Place { id = place, isVariable = true };
+                }
+                else
+                {
+                    output.locals[local] = Place { id = id, isVariable = false };
+                }
+            }
+            .Assign(place, value) =>
+            {
+                val id = idOf(var output, value);
+                val target = placeOf(var output, place);
+                output.add(.Store, [target, id]);
+            }
+            .If(condition, then, otherwise) =>
+            {
+                val id = idOf(var output, condition);
+                val first = output.newId();
+                val second = output.newId();
+                val after = if (otherwise.isEmpty) second else output.newId();
+                output.add(.SelectionMerge, [after, 0]);
+                output.end(.BranchConditional, [id, first, second]);
+                output.begin(first);
+                steps(var output, function, then);
+                output.goTo(after);
+                if (!otherwise.isEmpty)
+                {
+                    output.begin(second);
+                    steps(var output, function, otherwise);
+                    output.goTo(after);
+                }
+                output.begin(after);
+            }
+            .For(local, first, end, body) =>
+            {
+                val int = output.int();
+                val start = idOf(var output, first);
+                val last = idOf(var output, end);
+                val counter = output.local(int);
+                output.add(.Store, [counter, start]);
+                val bool_ = output.bool_();
+                val step1 = output.whole(1);
+                val loop = startLoop(var output);
+                val now = output.make(.Load, int, [counter]);
+                val goesOn = output.make(.SLessThan, bool_, [now, last]);
+                enterLoop(var output, loop, goesOn);
+                output.locals[local] = Place { id = now, isVariable = false };
+                steps(var output, function, body);
+                output.goTo(loop.next);
+                output.begin(loop.next);
+                val next = output.make(.IAdd, int, [now, step1]);
+                output.add(.Store, [counter, next]);
+                endLoop(var output, loop);
+            }
+            .While(condition, body) =>
+            {
+                val loop = startLoop(var output);
+                val goesOn = idOf(var output, condition);
+                enterLoop(var output, loop, goesOn);
+                steps(var output, function, body);
+                output.goTo(loop.next);
+                output.begin(loop.next);
+                endLoop(var output, loop);
+            }
+            .Return(value) =>
+            {
+                val id = idOf(var output, value);
+                output.end(.ReturnValue, [id]);
+            }
+            .Discard => output.end(.Kill, []),
+            .Break =>
+            {
+                val loop = &output.loops[output.loops.length - 1];
+                val end = loop.end;
+                output.goTo(end);
+            }
+            .Continue =>
+            {
+                val loop = &output.loops[output.loops.length - 1];
+                val next = loop.next;
+                output.goTo(next);
+            }
+        }
+    }
+
+    /// Starts the block that every round of a loop begins with.
+    Round startLoop(var Output output)
+    {
+        val round = Round { head = output.newId(), check = output.newId(), next = output.newId(), end = output.newId() };
+        output.goTo(round.head);
+        output.begin(round.head);
+        output.add(.LoopMerge, [round.end, round.next, 0]);
+        output.goTo(round.check);
+        output.begin(round.check);
+        return round;
+    }
+
+    void enterLoop(var Output output, Round round, uint32 goesOn)
+    {
+        val inside = output.newId();
+        output.end(.BranchConditional, [goesOn, inside, round.end]);
+        output.begin(inside);
+        output.loops.add(Loop { next = round.next, end = round.end });
+    }
+
+    void endLoop(var Output output, Round round)
+    {
+        output.goTo(round.head);
+        output.begin(round.end);
+        _ = output.loops.removeLast();
+    }
+
+    // ----------------------------------------------------------------- values
+
+    /// The address of something that changes.
+    uint32 placeOf(var Output output, program.Value value)
+    {
+        uint32 index = switch (value.what)
+        {
+            .Local(local) => return output.locals[local].id,
+            .Field(field) => cast<uint32>(field),
+            .Letters(_, which) => which[0],
+            else => panic("this has no place"),
+        };
+        val whole = placeOf(var output, value.parts[0]);
+        val form = output.pointer(.Function, typeOf(var output, value.form));
+        val number = output.whole(cast<int32>(index));
+        return output.make(.AccessChain, form, [whole, number]);
+    }
+
+    uint32 idOf(var Output output, program.Value value)
+    {
+        val form = typeOf(var output, value.form);
+        switch (value.what)
+        {
+            .Whole(number) => return output.whole(number),
+            .Number(number) => return output.number(number),
+            .Truth(isTrue) => return output.truth(isTrue),
+            .Local(index) =>
+            {
+                val place = output.locals[index];
+                return if (place.isVariable) output.make(.Load, form, [place.id]) else place.id;
+            }
+            .Uniform(block, field) =>
+            {
+                val target = output.pointer(.Uniform, form);
+                val number = output.whole(cast<int32>(field));
+                val place = output.make(.AccessChain, target, [blocks[block], number]);
+                return output.make(.Load, form, [place]);
+            }
+            .Both(operation) => return bothOf(var output, operation, value),
+            .Builtin(builtin) => return builtinOf(var output, builtin, value),
+            else =>
+            {
+            }
+        }
+        var List<uint32> parts = [];
+        for (part in value.parts)
+        {
+            parts.add(idOf(var output, part));
+        }
+        val length = program.lengthOf(value.form);
+        switch (value.what)
+        {
+            .Field(index) => return output.make(.CompositeExtract, form, [parts[0], cast<uint32>(index)]),
+            .Letters(count, which) =>
+            {
+                if (count == 1)
+                {
+                    return output.make(.CompositeExtract, form, [parts[0], which[0]]);
+                }
+                var List<uint32> words = [parts[0], parts[0]];
+                for (each in which[..count])
+                {
+                    words.add(each);
+                }
+                return output.make(.VectorShuffle, form, words);
+            }
+            .Negative => return output.make(if (value.form == .Int) Code.SNegate else Code.FNegate, form, parts),
+            .Not => return output.make(.LogicalNot, form, parts),
+            .Choice =>
+            {
+                var condition = parts[0];
+                if (length > 1)
+                {
+                    val bool_ = output.bool_();
+                    val many = output.type_(.TypeVector, [bool_, cast<uint32>(length)]);
+                    condition = spread(var output, many, condition, length);
+                }
+                return output.make(.Select, form, [condition, parts[1], parts[2]]);
+            }
+            .Call(called) =>
+            {
+                parts.insert(0, functions[called]);
+                return output.make(.FunctionCall, form, parts);
+            }
+            .Make => return if (length > 1 && parts.length == 1 && program.lengthOf(value.parts[0].form) == 1)
+                spread(var output, form, parts[0], length) else if (length > 1 && parts.length == 1) parts[0]
+                else output.make(.CompositeConstruct, form, parts),
+            .Convert => return output.make(if (value.form == .Int) Code.ConvertFToS else Code.ConvertSToF, form, parts),
+            .Sample(texture) =>
+            {
+                val image = imageOf(var output);
+                val sampled = output.type_(.TypeSampledImage, [image]);
+                val sampler_ = output.type_(.TypeSampler, []);
+                val picture = output.make(.Load, image, [textures[texture]]);
+                val how = output.make(.Load, sampler_, [sampler]);
+                val both = output.make(.SampledImage, sampled, [picture, how]);
+                return output.make(.ImageSampleImplicitLod, form, [both, parts[0]]);
+            }
+            else => panic("this value is new here"),
+        }
+    }
+
+    /// A vector with the same value everywhere.
+    uint32 spread(var Output output, uint32 form, uint32 id, usize length)
+    {
+        var List<uint32> same = [];
+        for (_ in 0..length)
+        {
+            same.add(id);
+        }
+        return output.make(.CompositeConstruct, form, same);
+    }
+
+    uint32 bothOf(var Output output, program.Operator operation, program.Value value)
+    {
+        val form = typeOf(var output, value.form);
+        val a = &value.parts[0];
+        val b = &value.parts[1];
+        var first = idOf(var output, *a);
+        var second = idOf(var output, *b);
+        if (a.form == .Matrix)
+        {
+            return output.make(.MatrixTimesVector, form, [first, second]);
+        }
+        val lengthOfA = program.lengthOf(a.form);
+        val lengthOfB = program.lengthOf(b.form);
+        if (lengthOfA < lengthOfB)
+        {
+            first = spread(var output, form, first, lengthOfB);
+        }
+        if (lengthOfB < lengthOfA)
+        {
+            second = spread(var output, form, second, lengthOfA);
+        }
+        val isWhole = a.form == .Int;
+        val isBool = a.form == .Bool;
+        val code = switch (operation)
+        {
+            .Add => if (isWhole) Code.IAdd else Code.FAdd,
+            .Subtract => if (isWhole) Code.ISub else Code.FSub,
+            .Multiply => if (isWhole) Code.IMul else Code.FMul,
+            .Divide => if (isWhole) Code.SDiv else Code.FDiv,
+            .Rest => if (isWhole) Code.SRem else Code.FRem,
+            .Equal => if (isWhole) Code.IEqual else if (isBool) Code.LogicalEqual else Code.FOrdEqual,
+            .Unequal => if (isWhole) Code.INotEqual else if (isBool) Code.LogicalNotEqual else Code.FUnordNotEqual,
+            .Less => if (isWhole) Code.SLessThan else Code.FOrdLessThan,
+            .LessOrEqual => if (isWhole) Code.SLessThanEqual else Code.FOrdLessThanEqual,
+            .More => if (isWhole) Code.SGreaterThan else Code.FOrdGreaterThan,
+            .MoreOrEqual => if (isWhole) Code.SGreaterThanEqual else Code.FOrdGreaterThanEqual,
+            .And => Code.LogicalAnd,
+            .Or => Code.LogicalOr,
+        };
+        return output.make(code, form, [first, second]);
+    }
+
+    uint32 builtinOf(var Output output, program.Builtin builtin, program.Value value)
+    {
+        val form = typeOf(var output, value.form);
+        val isWhole = value.form == .Int;
+        var List<uint32> parts = [library, 0];
+        for (part in value.parts)
+        {
+            parts.add(idOf(var output, part));
+        }
+        if (builtin == .Dot)
+        {
+            return output.make(.Dot, form, parts[2..]);
+        }
+        if (builtin == .Hash)
+        {
+            return hash(var output, parts[2..]);
+        }
+        // The numbers of the functions in the library.
+        parts[1] = switch (builtin)
+        {
+            .Sin => 13,
+            .Cos => 14,
+            .Floor => 8,
+            .Fract => 10,
+            .Abs => if (isWhole) 5 else 4,
+            .Sqrt => 31,
+            .Exp => 27,
+            .Pow => 26,
+            .Min => if (isWhole) 39 else 37,
+            .Max => if (isWhole) 42 else 40,
+            .Clamp => if (isWhole) 45 else 43,
+            .Mix => 46,
+            .Smoothstep => 49,
+            .Length => 66,
+            .Normalize => 69,
+            .Cross => 68,
+            .Reflect => 71,
+            .Dot, .Hash => 0,
+        };
+        if (builtin == .Mix && program.lengthOf(value.form) > 1)
+        {
+            parts[4] = spread(var output, form, parts[4], program.lengthOf(value.form));
+        }
+        return output.make(.ExtInst, form, parts);
+    }
+
+    /// The same steps as `hashOf` in the other languages.
+    uint32 hash(var Output output, []uint32 place)
+    {
+        val int = output.int();
+        val float = output.float();
+        val factors = [0x8da6_b343, 0xd816_3841, 0xcb1a_b31f];
+        var uint32 mixed = 0;
+        for (i, factor in factors)
+        {
+            val number = output.whole(unsafe bitCast<int32>(cast<uint32>(factor)));
+            val part = output.make(.IMul, int, [place[i], number]);
+            mixed = if (i == 0) part else output.make(.BitwiseXor, int, [mixed, part]);
+        }
+        val thirteen = output.whole(13);
+        val moved = output.make(.ShiftRightLogical, int, [mixed, thirteen]);
+        val crossed = output.make(.BitwiseXor, int, [mixed, moved]);
+        val factor = output.whole(0x5bd1_e995);
+        mixed = output.make(.IMul, int, [crossed, factor]);
+        val fifteen = output.whole(15);
+        val again = output.make(.ShiftRightLogical, int, [mixed, fifteen]);
+        mixed = output.make(.BitwiseXor, int, [mixed, again]);
+        val eight = output.whole(8);
+        val high = output.make(.ShiftRightLogical, int, [mixed, eight]);
+        val result = output.make(.ConvertUToF, float, [high]);
+        val largest = output.number(16_777_216);
+        return output.make(.FDiv, float, [result, largest]);
+    }
+}
+
+/// The parts of a loop.
+struct Round
+{
+    uint32 head;
+    uint32 check;
+    uint32 next;
+    uint32 end;
+}

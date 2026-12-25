@@ -1,0 +1,191 @@
+// What a checked shader consists of. Every output is written from this, so none of them has to
+// know anything about names or conversions.
+
+public enum Form
+{
+    Nothing,
+    Bool,
+    Int,
+    Float,
+    Vector2,
+    Vector3,
+    Vector4,
+    Color,
+    Matrix,
+    Texture,
+    Data(usize index),
+}
+
+/// How many numbers a vector has. 1 for a number, and 0 for everything else.
+public usize lengthOf(Form form)
+{
+    return switch (form)
+    {
+        .Int, .Float => 1,
+        .Vector2 => 2,
+        .Vector3 => 3,
+        .Vector4, .Color => 4,
+        else => 0,
+    };
+}
+
+public enum Operator
+{
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Rest,
+    Equal,
+    Unequal,
+    Less,
+    LessOrEqual,
+    More,
+    MoreOrEqual,
+    And,
+    Or,
+}
+
+/// Functions that every graphics card has.
+public enum Builtin
+{
+    Sin,
+    Cos,
+    Floor,
+    Fract,
+    Abs,
+    Sqrt,
+    Exp,
+    Pow,
+    Min,
+    Max,
+    Clamp,
+    Mix,
+    Smoothstep,
+    Dot,
+    Length,
+    Normalize,
+    Cross,
+    Reflect,
+    Hash, // A number from 0 to 1 for three whole numbers, which is the same everywhere.
+}
+
+public enum What
+{
+    Whole(int32 number),
+    Number(float32 number),
+    Truth(bool isTrue),
+    Local(usize index),
+    /// A number that the program sends: field of a block.
+    Uniform(usize block, usize field),
+    Field(usize index),
+    /// Some of the numbers of a vector, such as `xz`, which are 0 and 2.
+    Letters(usize count, [4]uint8 which),
+    Negative,
+    Not,
+    Both(Operator operation),
+    Choice,
+    Call(usize function),
+    Builtin(Builtin builtin),
+    /// A vector or data from its parts. One number for a vector goes everywhere.
+    Make,
+    /// From a whole number to one with a fraction, or the other way round, which cuts it off.
+    Convert,
+    Sample(usize texture),
+}
+
+public struct Value
+{
+    public Form form;
+    public What what;
+    public List<Value> parts = [];
+
+    public Value clone()
+    {
+        var result = Value { form = form, what = what };
+        for (part in parts)
+        {
+            result.parts.add(part.clone());
+        }
+        return result;
+    }
+}
+
+public enum Step
+{
+    Declare(usize local, Value value),
+    Assign(Value place, Value value),
+    If(Value condition, List<Step> then, List<Step> otherwise),
+    For(usize local, Value first, Value end, List<Step> body),
+    While(Value condition, List<Step> body),
+    Return(Value value),
+    Discard,
+    Break,
+    Continue,
+}
+
+public struct Local
+{
+    public string name;
+    public Form form;
+    public bool canChange;
+}
+
+public struct Function
+{
+    public string name;
+    public Form result;
+    public usize parameterCount = 0;
+    public List<Local> locals = []; ///< The parameters come first.
+    public List<Step> body = [];
+    public bool usesTextures = false;
+}
+
+public struct Field
+{
+    public string name;
+    public Form form;
+    public ?Value value = null;
+}
+
+public struct Data
+{
+    public string name;
+    public List<Field> fields = [];
+}
+
+/// Numbers that the program sends to the graphics card.
+public struct Block
+{
+    public string name;
+    public List<Field> fields = [];
+    public List<usize> offsets = [];
+    public usize size = 0;
+
+    /// Where the last field ends.
+    public usize end()
+    {
+        return if (fields.isEmpty) 0 else offsets[offsets.length - 1] + sizeOfType(fields[fields.length - 1].form);
+    }
+}
+
+public struct Program
+{
+    public List<Data> data = [];
+    public List<Function> functions = []; ///< In an order in which each one only calls earlier ones.
+    public List<Block> blocks = [];
+    public List<string> textures = [];
+    public usize corner = 0; ///< The function for the corners of triangles.
+    public usize pixel = 0;
+}
+
+/// Which bytes a value takes in a block. All graphics systems agree on these rules.
+public usize sizeOfType(Form form)
+{
+    return if (form == .Matrix) 64 else lengthOf(form) * 4;
+}
+
+public usize alignmentOfType(Form form)
+{
+    return if (form == .Matrix) 16 else if (lengthOf(form) == 3) 16 else lengthOf(form) * 4;
+}

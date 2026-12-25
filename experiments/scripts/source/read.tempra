@@ -1,0 +1,1067 @@
+// Reads the text of a script into its tree.
+
+import tree;
+
+/// What is wrong, and where.
+public enum Error
+{
+    At(uint32 line, string message),
+}
+
+public string describe(this Error error)
+{
+    return switch (error)
+    {
+        .At(line, message) => "line {line}: {message}",
+    };
+}
+
+enum TokenKind
+{
+    End,
+    Name,
+    Whole,
+    Number,
+    Text,
+    Sign,
+}
+
+struct Token
+{
+    TokenKind kind;
+    string text;
+    uint32 line;
+    List<string> before = []; ///< Comments in lines of their own, or in the middle of a line.
+    string after = ""; ///< The comment behind it, up to the end of the line.
+    bool hasGap = false;
+}
+
+Error!List<Token> split(str text, uint32 firstLine)
+{
+    var List<Token> tokens = [];
+    var List<string> comments = [];
+    var usize place = 0;
+    var line = firstLine;
+    var emptyLines = 0;
+    var hasGap = false;
+    while (place < text.length)
+    {
+        val letter = text[place];
+        val first = place;
+        if (letter == '\n')
+        {
+            line += 1;
+            place += 1;
+            emptyLines += 1;
+            hasGap = hasGap || emptyLines > 1;
+            continue;
+        }
+        if (letter == ' ' || letter == '\t' || letter == '\r')
+        {
+            place += 1;
+            continue;
+        }
+        val isFirstInLine = emptyLines > 0 || tokens.isEmpty;
+        emptyLines = 0;
+        if (text[place..].startsWith("//") || text[place..].startsWith("/*"))
+        {
+            val isShort = text[place + 1] == '/';
+            while (place < text.length && (if (isShort) text[place] != '\n' else !text[place..].startsWith("*/")))
+            {
+                line += if (text[place] == '\n') 1 else 0;
+                place += 1;
+            }
+            if (!isShort)
+            {
+                if (place == text.length)
+                {
+                    fail .At(line, "the comment does not end");
+                }
+                place += 2;
+            }
+            val comment = string(text[first..place].trimEnd());
+            val isLast = place == text.length || text[place] == '\n';
+            if (!isFirstInLine && isLast && comments.isEmpty)
+            {
+                tokens[tokens.length - 1].after = comment;
+            }
+            else
+            {
+                comments.add(comment);
+            }
+            continue;
+        }
+        var kind = TokenKind.Sign;
+        if (letter.isLetter() || letter == '_')
+        {
+            kind = .Name;
+            while (place < text.length && (text[place].isLetter() || text[place].isDigit() || text[place] == '_'))
+            {
+                place += 1;
+            }
+        }
+        else if (letter.isDigit())
+        {
+            kind = .Whole;
+            while (place < text.length && (text[place].isDigit() || text[place] == '_'))
+            {
+                place += 1;
+            }
+            if (place + 1 < text.length && text[place] == '.' && text[place + 1].isDigit())
+            {
+                kind = .Number;
+                place += 1;
+                while (place < text.length && text[place].isDigit())
+                {
+                    place += 1;
+                }
+            }
+        }
+        else if (letter == '"')
+        {
+            kind = .Text;
+            place = try endOfText(text, place, line);
+        }
+        else
+        {
+            place += if (isLongSign(text[place..])) 2 else 1;
+        }
+        val inside = if (kind == .Text) text[first + 1..place - 1] else text[first..place];
+        tokens.add(Token { kind = kind, text = string(inside), line = line, before = comments, hasGap = hasGap });
+        comments = [];
+        hasGap = false;
+    }
+    tokens.add(Token { kind = .End, text = "the end", line = line, before = comments, hasGap = hasGap });
+    return tokens;
+}
+
+bool isLongSign(str text)
+{
+    for (sign in ["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "..", "=>", "??", "?."])
+    {
+        if (text.startsWith(sign))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Goes over a text in quotes. It can have values in braces, which can have texts in them.
+Error!usize endOfText(str text, usize start, uint32 line)
+{
+    var place = start + 1;
+    while (place < text.length && text[place] != '\n')
+    {
+        val letter = text[place];
+        if (letter == '"')
+        {
+            return place + 1;
+        }
+        if (text[place..].startsWith("{{{{") || letter == '\\')
+        {
+            place += 2;
+        }
+        else if (letter == '{')
+        {
+            place += 1;
+            while (place < text.length && text[place] != '}' && text[place] != '\n')
+            {
+                place = if (text[place] == '"') try endOfText(text, place, line) else place + 1;
+            }
+        }
+        else
+        {
+            place += 1;
+        }
+    }
+    fail .At(line, "the text does not end");
+}
+
+public Error!tree.Node read(str text)
+{
+    var parser = Parser { tokens = try split(text, 1) };
+    var file = tree.Node { kind = .File, line = 1 };
+    while (parser.token().kind != .End)
+    {
+        file.parts.add(try parser.declaration());
+    }
+    file.tail = parser.commentsBefore();
+    return file;
+}
+
+struct Parser
+{
+    List<Token> tokens;
+    usize place = 0;
+    usize depth = 0;
+    List<string> loose = []; ///< Comments in the middle of something. They move above it.
+
+    // ----------------------------------------------------------------- tokens
+
+    *Token token()
+    {
+        return &tokens[place];
+    }
+
+    *Token ahead(usize count)
+    {
+        return &tokens[min(place + count, tokens.length - 1)];
+    }
+
+    void advance() var
+    {
+        if (place > 0)
+        {
+            val after = exchange(var tokens[place - 1].after, "");
+            if (!after.isEmpty)
+            {
+                loose.add(after);
+            }
+        }
+        for (comment in exchange(var tokens[place].before, []))
+        {
+            loose.add(comment.clone());
+        }
+        place = min(place + 1, tokens.length - 1);
+    }
+
+    Error wrong(str message)
+    {
+        return .At(token().line, string(message));
+    }
+
+    bool isAt(str text)
+    {
+        return isSame(token(), text);
+    }
+
+    bool skip(str text) var
+    {
+        if (!isAt(text))
+        {
+            return false;
+        }
+        advance();
+        return true;
+    }
+
+    Error!void require(str text) var
+    {
+        if (!skip(text))
+        {
+            fail wrong("expected '{text}', found '{token().text}'");
+        }
+    }
+
+    Error!string name() var
+    {
+        if (token().kind != .Name)
+        {
+            fail wrong("expected a name, found '{token().text}'");
+        }
+        val text = token().text.clone();
+        advance();
+        return text;
+    }
+
+    // ------------------------------------------------------- comments and lines
+
+    List<string> commentsBefore() var
+    {
+        return exchange(var tokens[place].before, []);
+    }
+
+    /// Something that has a line of its own, with the comments above.
+    tree.Node begin(tree.Kind kind) var
+    {
+        val hasGap = token().hasGap;
+        val line = token().line;
+        var comments = commentsBefore();
+        if (place > 0 && !tokens[place - 1].after.isEmpty)
+        {
+            // Behind the brace that everything here is in.
+            comments.insert(0, exchange(var tokens[place - 1].after, ""));
+        }
+        return tree.Node { kind = kind, line = line, hasGap = hasGap, before = comments };
+    }
+
+    /// Gives it the comment behind it, and those that were in the middle of it.
+    void finish(var tree.Node node, usize looseBefore) var
+    {
+        for (i in looseBefore..loose.length)
+        {
+            node.before.add(loose[i].clone());
+        }
+        loose.shorten(looseBefore);
+        node.after = exchange(var tokens[place - 1].after, "");
+    }
+
+    tree.Node value(tree.Kind kind, own string text = "")
+    {
+        return tree.Node { kind = kind, text = text, line = token().line };
+    }
+
+    // ----------------------------------------------------------- declarations
+
+    Error!tree.Node declaration() var
+    {
+        val mark = loose.length;
+        var result = begin(.File);
+        if (skip("import"))
+        {
+            result.kind = .Import;
+            result.text = try path();
+            if (skip("as"))
+            {
+                result.words.add(try name());
+            }
+            try require(";");
+        }
+        else if (skip("val"))
+        {
+            result.kind = .Constant;
+            result.text = try name();
+            try require("=");
+            result.parts.add(try expression());
+            try require(";");
+        }
+        else if (isAt("object") || isAt("data") || isAt("enum") || isAt("material") || isAt("effect") || isAt("pass"))
+        {
+            result.kind = groupCalled(token().text);
+            advance();
+            try group(var result);
+        }
+        else
+        {
+            try member(var result);
+        }
+        finish(var result, mark);
+        return result;
+    }
+
+    Error!string path() var
+    {
+        var text = try name();
+        while (skip("."))
+        {
+            text.append(".");
+            text.append(try name());
+        }
+        return text;
+    }
+
+    /// The name, and what is in the braces.
+    Error!void group(var tree.Node node) var
+    {
+        node.text = try name();
+        try require("{{");
+        while (!isAt("}}"))
+        {
+            if (token().kind == .End)
+            {
+                fail wrong("'{node.text}' does not end");
+            }
+            val mark = loose.length;
+            var part = begin(if (node.kind == .Enum) tree.Kind.Case else tree.Kind.Field);
+            if (node.kind == .Enum)
+            {
+                part.text = try name();
+                if (skip("("))
+                {
+                    try parameters(var part);
+                }
+                if (!isAt("}}"))
+                {
+                    try require(",");
+                }
+            }
+            else
+            {
+                try member(var part);
+            }
+            finish(var part, mark);
+            node.parts.add(part);
+        }
+        node.tail = commentsBefore();
+        try require("}}");
+    }
+
+    Error!void member(var tree.Node node) var
+    {
+        val isOther = ahead(1).kind == .Name;
+        if (isOther && isAt("state"))
+        {
+            advance();
+            node.kind = .State;
+            return try group(var node);
+        }
+        if (isOther && isAt("needs"))
+        {
+            advance();
+            node.kind = .Needs;
+            node.words.add(try name());
+            while (skip(","))
+            {
+                node.words.add(try name());
+            }
+            return try require(";");
+        }
+        if (isOther && isAt("event"))
+        {
+            advance();
+            node.kind = .Event;
+            node.text = try name();
+            try require("(");
+            try parameters(var node);
+            return try require(";");
+        }
+        if (isOther && isAt("request"))
+        {
+            advance();
+            node.kind = .Request;
+            node.text = try name();
+            try require("(");
+            try parameters(var node);
+            node.parts.add(try block());
+            return;
+        }
+        if (isOther && isAt("on"))
+        {
+            advance();
+            node.kind = .Handler;
+            node.text = try path();
+            if (skip("("))
+            {
+                try parameters(var node);
+            }
+            if (skip("restart"))
+            {
+                node.words.add("restart");
+            }
+            node.parts.add(try block());
+            return;
+        }
+        while (isOther && (isAt("public") || isAt("shared") || isAt("saved") || isAt("hidden")))
+        {
+            node.words.add(token().text.clone());
+            advance();
+        }
+        node.kind = .Field;
+        node.parts.add(try readType());
+        node.text = try name();
+        if (skip("("))
+        {
+            node.kind = .Function;
+            try parameters(var node);
+            node.parts.add(try block());
+            return;
+        }
+        if (skip("="))
+        {
+            node.parts.add(try expression());
+        }
+        try require(";");
+    }
+
+    /// Up to the `)`.
+    Error!void parameters(var tree.Node node) var
+    {
+        var isFirst = true;
+        while (!skip(")"))
+        {
+            if (!isFirst)
+            {
+                try require(",");
+            }
+            isFirst = false;
+            var parameter = value(.Parameter);
+            parameter.parts.add(try readType());
+            parameter.text = try name();
+            if (skip("="))
+            {
+                parameter.parts.add(try expression());
+            }
+            node.parts.add(parameter);
+        }
+    }
+
+    Error!tree.Node readType() var
+    {
+        if (skip("?"))
+        {
+            var maybe = value(.Maybe);
+            maybe.parts.add(try readType());
+            return maybe;
+        }
+        var result = value(.Type);
+        result.text = try name();
+        if (skip("<"))
+        {
+            result.parts.add(try readType());
+            while (skip(","))
+            {
+                result.parts.add(try readType());
+            }
+            try require(">");
+        }
+        return result;
+    }
+
+    // ------------------------------------------------------------- statements
+
+    Error!tree.Node block() var
+    {
+        var result = value(.Block);
+        try require("{{");
+        depth += 1;
+        if (depth > 60)
+        {
+            fail wrong("this is too deep inside of other blocks");
+        }
+        while (!isAt("}}"))
+        {
+            if (token().kind == .End)
+            {
+                fail wrong("a block does not end");
+            }
+            val mark = loose.length;
+            var node = begin(.Do);
+            try statement(var node);
+            finish(var node, mark);
+            result.parts.add(node);
+        }
+        result.tail = commentsBefore();
+        try require("}}");
+        depth -= 1;
+        return result;
+    }
+
+    /// Whether a type and then a name stand here, as in `List<int> all = ...`.
+    bool isAtTyped()
+    {
+        var usize next = 0;
+        while (isSame(ahead(next), "?"))
+        {
+            next += 1;
+        }
+        if (ahead(next).kind != .Name)
+        {
+            return false;
+        }
+        next += 1;
+        if (isSame(ahead(next), "<"))
+        {
+            var open = 0;
+            while (true)
+            {
+                val each = ahead(next);
+                open += if (isSame(each, "<")) 1 else if (isSame(each, ">")) -1 else 0;
+                if (each.kind != .Name && !isSame(each, "<") && !isSame(each, ">") && !isSame(each, ",") && !isSame(each, "?"))
+                {
+                    return false;
+                }
+                next += 1;
+                if (open == 0)
+                {
+                    break;
+                }
+            }
+        }
+        return ahead(next).kind == .Name && isSame(ahead(next + 1), "=");
+    }
+
+    Error!void statement(var tree.Node node) var
+    {
+        if (isAt("if"))
+        {
+            return try ifStatement(var node);
+        }
+        if (isAt("for"))
+        {
+            return try forStatement(var node);
+        }
+        if (isAt("switch"))
+        {
+            return try switchStatement(var node);
+        }
+        if (isAt("while") || isAt("every"))
+        {
+            node.kind = if (isAt("while")) tree.Kind.While else tree.Kind.Every;
+            advance();
+            node.parts.add(try condition());
+            node.parts.add(try block());
+            return;
+        }
+        if (skip("wait"))
+        {
+            node.kind = if (isAt("until")) tree.Kind.WaitUntil else if (isAt("for")) tree.Kind.WaitFor else tree.Kind.Wait;
+            if (node.kind != .Wait)
+            {
+                advance();
+            }
+            node.parts.add(try expression());
+        }
+        else if (isAt("become") && ahead(1).kind == .Name)
+        {
+            advance();
+            node.kind = .Become;
+            node.text = try name();
+        }
+        else if (skip("return"))
+        {
+            node.kind = .Return;
+            if (!isAt(";"))
+            {
+                node.parts.add(try expression());
+            }
+        }
+        else if (isAt("break") || isAt("continue") || isAt("discard"))
+        {
+            node.kind = if (isAt("break")) tree.Kind.Break else if (isAt("continue")) tree.Kind.Continue else tree.Kind.Discard;
+            advance();
+        }
+        else if (isAt("val") || isAt("var"))
+        {
+            node.kind = if (isAt("val")) tree.Kind.Val else tree.Kind.Var;
+            advance();
+            node.text = try name();
+            try require("=");
+            node.parts.add(try expression());
+        }
+        else if (isAtTyped())
+        {
+            node.kind = .Typed;
+            node.parts.add(try readType());
+            node.text = try name();
+            try require("=");
+            node.parts.add(try expression());
+        }
+        else
+        {
+            try simple(var node);
+        }
+        try require(";");
+    }
+
+    /// A call or an assignment.
+    Error!void simple(var tree.Node node) var
+    {
+        val target = try postfix();
+        val isAssignment = isAt("=") || isAt("+=") || isAt("-=") || isAt("*=") || isAt("/=");
+        if (!isAssignment && target.kind != .Call)
+        {
+            fail wrong("this does nothing; expected a call or an assignment");
+        }
+        node.kind = if (isAssignment) tree.Kind.Assignment else tree.Kind.Do;
+        node.parts.add(target);
+        if (isAssignment)
+        {
+            node.text = token().text.clone();
+            advance();
+            node.parts.add(try expression());
+        }
+    }
+
+    Error!tree.Node condition() var
+    {
+        try require("(");
+        val result = try expression();
+        try require(")");
+        return result;
+    }
+
+    Error!void ifStatement(var tree.Node node) var
+    {
+        node.kind = .If;
+        try require("if");
+        node.parts.add(try condition());
+        node.parts.add(try block());
+        if (skip("else"))
+        {
+            if (isAt("if"))
+            {
+                var other = value(.If);
+                try ifStatement(var other);
+                node.parts.add(other);
+            }
+            else
+            {
+                node.parts.add(try block());
+            }
+        }
+    }
+
+    Error!void forStatement(var tree.Node node) var
+    {
+        node.kind = .For;
+        try require("for");
+        try require("(");
+        node.words.add(try name());
+        if (skip(","))
+        {
+            node.words.add(try name());
+        }
+        try require("in");
+        node.parts.add(try expression());
+        if (skip(".."))
+        {
+            node.parts.add(try expression());
+        }
+        try require(")");
+        node.parts.add(try block());
+    }
+
+    Error!void switchStatement(var tree.Node node) var
+    {
+        node.kind = .Switch;
+        try require("switch");
+        node.parts.add(try condition());
+        try require("{{");
+        while (!isAt("}}"))
+        {
+            val mark = loose.length;
+            var branch = begin(.Branch);
+            if (!skip("else"))
+            {
+                branch.parts.add(try pattern());
+                while (skip(","))
+                {
+                    branch.parts.add(try pattern());
+                }
+            }
+            try require("=>");
+            if (isAt("{{"))
+            {
+                branch.parts.add(try block());
+            }
+            else
+            {
+                var action = value(.Do);
+                try simple(var action);
+                branch.parts.add(action);
+                try require(";");
+            }
+            finish(var branch, mark);
+            node.parts.add(branch);
+        }
+        node.tail = commentsBefore();
+        try require("}}");
+    }
+
+    Error!tree.Node pattern() var
+    {
+        if (!isAt("."))
+        {
+            return try unary();
+        }
+        advance();
+        var result = value(.Pattern);
+        result.text = try name();
+        if (skip("("))
+        {
+            result.words.add(try name());
+            while (skip(","))
+            {
+                result.words.add(try name());
+            }
+            try require(")");
+        }
+        return result;
+    }
+
+    // ----------------------------------------------------------------- values
+
+    Error!tree.Node expression() var
+    {
+        depth += 1;
+        if (depth > 60)
+        {
+            fail wrong("this is too deep inside of other values");
+        }
+        val result = if (isAt("if")) try choice() else if (isAtShort()) try short() else try binary(1);
+        depth -= 1;
+        return result;
+    }
+
+    Error!tree.Node choice() var
+    {
+        var result = value(.Choice);
+        try require("if");
+        result.parts.add(try condition());
+        result.parts.add(try expression());
+        try require("else");
+        result.parts.add(try expression());
+        return result;
+    }
+
+    /// Whether a function such as `(a, b) => a + b` begins here.
+    bool isAtShort()
+    {
+        if (token().kind == .Name)
+        {
+            return isSame(ahead(1), "=>");
+        }
+        var usize next = 1;
+        while (isAt("(") && ahead(next).kind == .Name)
+        {
+            if (isSame(ahead(next + 1), ")"))
+            {
+                return next > 1 && isSame(ahead(next + 2), "=>");
+            }
+            if (!isSame(ahead(next + 1), ","))
+            {
+                return false;
+            }
+            next += 2;
+        }
+        return false;
+    }
+
+    Error!tree.Node short() var
+    {
+        var result = value(.Short);
+        if (skip("("))
+        {
+            result.words.add(try name());
+            while (skip(","))
+            {
+                result.words.add(try name());
+            }
+            try require(")");
+        }
+        else
+        {
+            result.words.add(try name());
+        }
+        try require("=>");
+        result.parts.add(try expression());
+        return result;
+    }
+
+    /// Operators that bind at least as much as this level.
+    Error!tree.Node binary(int32 level) var
+    {
+        var result = try unary();
+        while (true)
+        {
+            val isExists = isAt("exists");
+            val found = if (isExists) 4 else if (token().kind == .Sign) tree.levelOfSign(token().text) else -1;
+            if (found < level)
+            {
+                return result;
+            }
+            var both = value(if (isExists) tree.Kind.Exists else tree.Kind.Binary, if (isExists) "" else token().text.clone());
+            advance();
+            both.parts.add(result);
+            if (!isExists)
+            {
+                both.parts.add(try binary(found + 1));
+            }
+            if (found == 4 && (isAt("exists") || (token().kind == .Sign && tree.levelOfSign(token().text) == 4)))
+            {
+                fail wrong("comparisons cannot follow each other");
+            }
+            result = both;
+        }
+    }
+
+    Error!tree.Node unary() var
+    {
+        if (isAt("-") || isAt("!"))
+        {
+            var result = value(.Unary, token().text.clone());
+            advance();
+            result.parts.add(try unary());
+            return result;
+        }
+        return try postfix();
+    }
+
+    Error!tree.Node postfix() var
+    {
+        var result = try atom();
+        while (true)
+        {
+            var outer = value(.Member);
+            if (isAt(".") || isAt("?."))
+            {
+                outer.kind = if (isAt(".")) tree.Kind.Member else tree.Kind.MaybeMember;
+                advance();
+                outer.text = try name();
+                outer.parts.add(result);
+            }
+            else if (skip("("))
+            {
+                outer.kind = .Call;
+                outer.parts.add(result);
+                try items(var outer, ")");
+            }
+            else if (skip("["))
+            {
+                outer.kind = .Item;
+                outer.parts.add(result);
+                outer.parts.add(try expression());
+                try require("]");
+            }
+            else
+            {
+                return result;
+            }
+            result = outer;
+        }
+    }
+
+    /// Everything up to the bracket at the end, with commas between.
+    Error!void items(var tree.Node node, str end) var
+    {
+        node.isBroken = !isAt(end) && token().line > tokens[place - 1].line;
+        while (!isAt(end))
+        {
+            val mark = loose.length;
+            var item = begin(.Setting);
+            val before = exchange(var item.before, []);
+            val isSetting = node.kind == .New || (node.kind == .Call && token().kind == .Name && isSame(ahead(1), ":"));
+            if (isSetting)
+            {
+                item.kind = if (node.kind == .New) tree.Kind.Setting else tree.Kind.Named;
+                item.text = try name();
+                try require(if (node.kind == .New) "=" else ":");
+                item.parts.add(try expression());
+            }
+            else
+            {
+                item = try expression();
+            }
+            if (!isAt(end))
+            {
+                try require(",");
+            }
+            if (node.isBroken)
+            {
+                item.before = before;
+                finish(var item, mark);
+            }
+            else
+            {
+                for (comment in before)
+                {
+                    loose.add(comment.clone());
+                }
+            }
+            node.parts.add(item);
+        }
+        if (node.isBroken)
+        {
+            node.tail = commentsBefore();
+        }
+        try require(end);
+    }
+
+    Error!tree.Node atom() var
+    {
+        if (skip("("))
+        {
+            var inside = try expression();
+            try require(")");
+            inside.brackets += 1;
+            return inside;
+        }
+        var result = value(.Name);
+        if (skip("["))
+        {
+            result.kind = .List;
+            try items(var result, "]");
+            return result;
+        }
+        if (skip("."))
+        {
+            result.kind = .Dot;
+            result.text = try name();
+            return result;
+        }
+        result.kind = switch (token().kind)
+        {
+            .Whole => tree.Kind.Whole,
+            .Number => tree.Kind.Number,
+            .Text => tree.Kind.Text,
+            .Name => if (isAt("true")) tree.Kind.True else if (isAt("false")) tree.Kind.False else if (isAt("null")) tree.Kind.Null else tree.Kind.Name,
+            else => fail wrong("expected a value, found '{token().text}'"),
+        };
+        result.text = token().text.clone();
+        if (result.kind == .Text)
+        {
+            try pieces(var result);
+        }
+        advance();
+        if (result.kind == .Name && isAt("{{"))
+        {
+            advance();
+            result.kind = .New;
+            try items(var result, "}}");
+        }
+        return result;
+    }
+
+    /// Splits a text with values in it, such as `"Score: {score}"`.
+    Error!void pieces(var tree.Node node)
+    {
+        val text = node.text.clone();
+        var List<tree.Node> parts = [];
+        var usize first = 0;
+        var usize next = 0;
+        while (next < text.length)
+        {
+            if (text[next..].startsWith("{{{{") || text[next] == '\\')
+            {
+                next += 2;
+                continue;
+            }
+            if (text[next] != '{')
+            {
+                next += 1;
+                continue;
+            }
+            parts.add(tree.Node { kind = .Text, text = string(text[first..next]), line = node.line });
+            first = next + 1;
+            next = first;
+            while (next < text.length && text[next] != '}')
+            {
+                next = if (text[next] == '"') try endOfText(text, next, node.line) else next + 1;
+            }
+            var inner = Parser { tokens = try split(text[first..next], node.line), depth = depth + 1 };
+            parts.add(try inner.expression());
+            if (inner.token().kind != .End)
+            {
+                fail .At(node.line, "expected '}}' in the text, found '{inner.token().text}'");
+            }
+            next += 1;
+            first = next;
+        }
+        if (!parts.isEmpty)
+        {
+            parts.add(tree.Node { kind = .Text, text = string(text[first..]), line = node.line });
+            node.kind = .Format;
+            node.text = "";
+            node.parts = parts;
+        }
+    }
+}
+
+bool isSame(*Token token, str text)
+{
+    return (token.kind == .Name || token.kind == .Sign) && token.text == text;
+}
+
+tree.Kind groupCalled(str word)
+{
+    return switch (word)
+    {
+        "object" => .Object,
+        "data" => .Data,
+        "enum" => .Enum,
+        "material" => .Material,
+        "effect" => .Effect,
+        else => .Pass,
+    };
+}

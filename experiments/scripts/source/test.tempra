@@ -1,0 +1,151 @@
+// Checks that scripts lose nothing on their way through text, tree and nodes.
+
+import graph;
+import read;
+import std.files;
+import std.json;
+import tree;
+import write;
+
+string sample(str name)
+{
+    return files.readText("../samples/{name}.ridge") catch (_) panic("run this in the folder 'source'");
+}
+
+tree.Node treeFrom(str text)
+{
+    return read.read(text) catch (error) panic("{error.describe()}");
+}
+
+/// All words and signs of a text, without the commas and parentheses that the style decides about.
+string wordsOf(str text)
+{
+    var string result = "";
+    for (each in text)
+    {
+        if (each != ' ' && each != '\n' && each != ',')
+        {
+            result.appendCharacter(cast<char32>(each));
+        }
+    }
+    return result;
+}
+
+test "text, tree and nodes hold the same"
+{
+    for (name in ["catch", "lantern", "duel", "snow", "odd", "comments"])
+    {
+        val text = sample(name);
+        var file = treeFrom(text);
+        val styled = write.write(file);
+        // The style changes nothing but spaces, line ends and commas at the end of lists.
+        expect(name == "comments" || wordsOf(styled) == wordsOf(text));
+        expect(write.write(treeFrom(styled)) == styled);
+        // The nodes go through a file, so nothing can be left behind in memory.
+        val saved = json.write(graph.graphOf(var file));
+        val loaded = json.read<graph.Graph>(saved) catch (_) panic("the nodes cannot be read");
+        expect(write.write(graph.treeOf(loaded)) == styled);
+        expect(graph.isSound(loaded));
+    }
+}
+
+test "every comment stays"
+{
+    val text = sample("comments");
+    val styled = write.write(treeFrom(text));
+    for (number in 1..=17)
+    {
+        expect(styled.contains("c{number}."));
+    }
+    expect(styled == sample("comments-styled"));
+}
+
+/// The number of the node with this text.
+uint32 nodeWith(graph.Graph nodes, tree.Kind kind, str text)
+{
+    val place = nodes.boxes.findWhere((each) => each.kind == kind && each.text == text) ?? panic("there is no '{text}'");
+    return nodes.boxes[place].id;
+}
+
+/// The lines that only one of the texts has.
+string changesBetween(str old, str new_)
+{
+    var string result = "";
+    for (line in old.split("\n"))
+    {
+        if (!new_.contains("{line}\n"))
+        {
+            result.append(string("-{line.trim()}\n"));
+        }
+    }
+    for (line in new_.split("\n"))
+    {
+        if (!old.contains("{line}\n"))
+        {
+            result.append(string("+{line.trim()}\n"));
+        }
+    }
+    return result;
+}
+
+test "a change in the nodes changes only that in the text"
+{
+    var file = treeFrom(sample("catch"));
+    val before = write.write(file);
+    var nodes = graph.graphOf(var file);
+
+    // One name, everywhere.
+    val speed = nodeWith(nodes, .Field, "speed");
+    graph.rename(var nodes, speed, 0, "pace") catch (_)
+    {
+        panic("refused");
+    }
+    val renamed = write.write(graph.treeOf(nodes));
+    expect(changesBetween(before, renamed) ==
+        "-float speed = 9;\n-position.x += input.axis(\"walk\") * speed * step;\n+float pace = 9;\n+position.x += input.axis(\"walk\") * pace * step;\n");
+
+    // A number in a socket.
+    val wait = nodes.boxes[nodes.boxes.findWhere((each) => each.kind == .Wait && each.inputs[0].kind == .Number) ?? 0].id;
+    graph.setSocket(var nodes, wait, 0, .Number, "0.25");
+    val waited = write.write(graph.treeOf(nodes));
+    expect(changesBetween(renamed, waited) == "-wait 0.1;\n+wait 0.25;\n");
+
+    // A new statement, and one less.
+    val other = treeFrom("object A {{ on start {{ play(\"done.ogg\"); }} }}");
+    val added = graph.insertStatement(var nodes, wait, graph.cloneOf(other.parts[0].parts[0].parts[0].parts[0])) catch (_) panic("refused");
+    expect(changesBetween(waited, write.write(graph.treeOf(nodes))) == "+play(\"done.ogg\");\n");
+    graph.removeStatement(var nodes, added);
+    expect(write.write(graph.treeOf(nodes)) == waited);
+}
+
+test "a name that is taken is refused"
+{
+    var file = treeFrom("object A\n{{\n    int score = 0;\n\n    on hit(int points)\n    {{\n        score += points;\n    }}\n}}\n");
+    var nodes = graph.graphOf(var file);
+    val before = write.write(graph.treeOf(nodes));
+    val score = nodeWith(nodes, .Field, "score");
+    var wasRefused = false;
+    graph.rename(var nodes, score, 0, "points") catch (_)
+    {
+        wasRefused = true;
+    }
+    expect(wasRefused && write.write(graph.treeOf(nodes)) == before);
+}
+
+test "nodes keep their numbers when the text changes"
+{
+    val text = sample("catch");
+    var old = treeFrom(text);
+    val nodes = graph.graphOf(var old);
+    var changed = treeFrom(text.replace("score += flake.points;", "print(\"caught\");\n        score += flake.points * 2;").replace("pause * 0.98", "pause * 0.9"));
+    graph.keepNumbers(old, var changed);
+    val after = graph.graphOf(var changed);
+    var stayed = 0;
+    for (box in nodes.boxes)
+    {
+        val place = after.find(box.id);
+        stayed += if (place != null && after.boxes[place].kind == box.kind && after.boxes[place].text == box.text) 1 else 0;
+    }
+    expect(stayed == cast<int32>(nodes.boxes.length));
+    expect(after.boxes.length == nodes.boxes.length + 3); // The new statement, its call and the product.
+}

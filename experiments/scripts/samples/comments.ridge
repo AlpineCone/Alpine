@@ -1,0 +1,30 @@
+// c1. At the top
+// c2. and below
+
+object Lamp /* c3. behind the name */
+{ // c4. behind a brace
+    // c5. above a field
+    float light = 1; // c6. behind a field
+
+    /* c7. a block
+       of two lines */
+    on update // c8. behind the head
+    {
+        if (light > 0) // c9. behind a condition
+        {
+            light -= /* c10. in a formula */ step;
+        }
+        // c11. before the else
+        else
+        {
+            // c12. alone in a block
+        }
+        items = [ // c13. behind a bracket
+            1, // c14. behind an item
+            // c15. above an item
+            2
+        ];
+        // c16. at the end of a block
+    }
+}
+// c17. at the end

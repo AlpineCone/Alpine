@@ -1,0 +1,568 @@
+// Reads the text of a shader into a tree. Shaders are written in Ridge, the language of Alpine,
+// and use the part of it that a graphics card can run.
+
+/// What is wrong, and where.
+public enum Error
+{
+    At(string file, uint32 line, string message),
+}
+
+public string describe(this Error error)
+{
+    return switch (error)
+    {
+        .At(file, line, message) => "{file}:{line}: {message}",
+    };
+}
+
+public enum Kind
+{
+    // Declarations
+    File, // All declarations of a file.
+    Data, // Fields.
+    Pass, // Fields and functions.
+    Material, // The same.
+    Field, // A type, and a value if it has one.
+    Function, // The type of the result, the parameters and a block.
+    Parameter, // A type.
+    Type,
+
+    // Statements
+    Block,
+    Val, // A value.
+    Var, // A value.
+    Typed, // A type and a value.
+    Assignment, // A place and a value. The text is the operator.
+    If, // A condition, a block, and a block or another `if` if it has an `else`.
+    For, // The first number, the end and a block.
+    While, // A condition and a block.
+    Return, // A value.
+    Discard,
+    Break,
+    Continue,
+
+    // Values
+    Whole,
+    Number,
+    Text,
+    True,
+    False,
+    Name,
+    Member, // A value.
+    Call, // What is called, and the arguments.
+    New, // The settings.
+    Setting, // A value.
+    Unary, // A value. The text is the operator.
+    Binary, // Two values.
+    Choice, // A condition and two values.
+}
+
+public struct Node
+{
+    public Kind kind;
+    public string text;
+    public uint32 line;
+    public List<Node> parts = [];
+}
+
+enum TokenKind
+{
+    End,
+    Name,
+    Whole,
+    Number,
+    Text,
+    Sign,
+}
+
+struct Token
+{
+    TokenKind kind;
+    string text;
+    uint32 line;
+}
+
+Error!List<Token> split(str file, str text)
+{
+    var List<Token> tokens = [];
+    var usize place = 0;
+    var uint32 line = 1;
+    while (place < text.length)
+    {
+        val letter = text[place];
+        val first = place;
+        if (letter == '\n')
+        {
+            line += 1;
+            place += 1;
+        }
+        else if (letter == ' ' || letter == '\t' || letter == '\r')
+        {
+            place += 1;
+        }
+        else if (text[place..].startsWith("//"))
+        {
+            while (place < text.length && text[place] != '\n')
+            {
+                place += 1;
+            }
+        }
+        else if (letter.isLetter() || letter == '_')
+        {
+            while (place < text.length && (text[place].isLetter() || text[place].isDigit() || text[place] == '_'))
+            {
+                place += 1;
+            }
+            tokens.add(Token { kind = .Name, text = string(text[first..place]), line = line });
+        }
+        else if (letter.isDigit())
+        {
+            var kind = TokenKind.Whole;
+            while (place < text.length && text[place].isDigit())
+            {
+                place += 1;
+            }
+            if (place + 1 < text.length && text[place] == '.' && text[place + 1].isDigit())
+            {
+                kind = .Number;
+                place += 1;
+                while (place < text.length && text[place].isDigit())
+                {
+                    place += 1;
+                }
+            }
+            tokens.add(Token { kind = kind, text = string(text[first..place]), line = line });
+        }
+        else if (letter == '"')
+        {
+            place += 1;
+            while (place < text.length && text[place] != '"' && text[place] != '\n')
+            {
+                place += 1;
+            }
+            if (place == text.length || text[place] != '"')
+            {
+                fail .At(string(file), line, "the text does not end");
+            }
+            place += 1;
+            tokens.add(Token { kind = .Text, text = string(text[first + 1..place - 1]), line = line });
+        }
+        else
+        {
+            var usize length = 1;
+            for (sign in ["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", ".."])
+            {
+                if (text[place..].startsWith(sign))
+                {
+                    length = 2;
+                }
+            }
+            place += length;
+            tokens.add(Token { kind = .Sign, text = string(text[first..place]), line = line });
+        }
+    }
+    tokens.add(Token { kind = .End, text = "the end of the file", line = line });
+    return tokens;
+}
+
+/// Reads a file. The name is for errors.
+public Error!Node read(str file, str text)
+{
+    var parser = Parser { file = string(file), tokens = try split(file, text) };
+    var result = Node { kind = .File, text = string(file), line = 1 };
+    while (parser.token().kind != .End)
+    {
+        result.parts.add(try parser.declaration());
+    }
+    return result;
+}
+
+struct Parser
+{
+    string file;
+    List<Token> tokens;
+    usize place = 0;
+    usize depth = 0;
+
+    *Token token()
+    {
+        return &tokens[place];
+    }
+
+    *Token after()
+    {
+        return &tokens[min(place + 1, tokens.length - 1)];
+    }
+
+    Error wrong(str message)
+    {
+        return .At(file.clone(), token().line, string(message));
+    }
+
+    bool isAt(str text)
+    {
+        return (token().kind == .Name || token().kind == .Sign) && token().text == text;
+    }
+
+    bool skip(str text) var
+    {
+        if (!isAt(text))
+        {
+            return false;
+        }
+        place += 1;
+        return true;
+    }
+
+    Error!void require(str text) var
+    {
+        if (!skip(text))
+        {
+            fail wrong("expected '{text}', found '{token().text}'");
+        }
+    }
+
+    Error!string name() var
+    {
+        if (token().kind != .Name)
+        {
+            fail wrong("expected a name, found '{token().text}'");
+        }
+        place += 1;
+        return tokens[place - 1].text.clone();
+    }
+
+    Node node(Kind kind, own string text = "")
+    {
+        return Node { kind = kind, text = text, line = token().line };
+    }
+
+    // ----------------------------------------------------------- declarations
+
+    Error!Node readType() var
+    {
+        var result = node(.Type);
+        result.text = try name();
+        return result;
+    }
+
+    Error!Node declaration() var
+    {
+        val kind = if (isAt("data")) Kind.Data else if (isAt("pass")) Kind.Pass else if (isAt("material")) Kind.Material else Kind.Function;
+        if (kind == .Function)
+        {
+            return try member(false);
+        }
+        var result = node(kind);
+        place += 1;
+        result.text = try name();
+        try require("{{");
+        while (!skip("}}"))
+        {
+            result.parts.add(try member(true));
+        }
+        return result;
+    }
+
+    /// A field or a function.
+    Error!Node member(bool canBeField) var
+    {
+        var result = node(.Function);
+        result.parts.add(try readType());
+        result.text = try name();
+        if (!isAt("(") && canBeField)
+        {
+            result.kind = .Field;
+            if (skip("="))
+            {
+                result.parts.add(try expression());
+            }
+            try require(";");
+            return result;
+        }
+        try require("(");
+        while (!skip(")"))
+        {
+            if (result.parts.length > 1)
+            {
+                try require(",");
+            }
+            var parameter = node(.Parameter);
+            parameter.parts.add(try readType());
+            parameter.text = try name();
+            result.parts.add(parameter);
+        }
+        result.parts.add(try block());
+        return result;
+    }
+
+    // ------------------------------------------------------------- statements
+
+    Error!Node block() var
+    {
+        var result = node(.Block);
+        try require("{{");
+        depth += 1;
+        if (depth > 60)
+        {
+            fail wrong("this is too deep inside of other blocks");
+        }
+        while (!skip("}}"))
+        {
+            result.parts.add(try statement());
+        }
+        depth -= 1;
+        return result;
+    }
+
+    Error!Node statement() var
+    {
+        var result = node(.Return);
+        if (isAt("if"))
+        {
+            return try ifStatement();
+        }
+        if (skip("for"))
+        {
+            result.kind = .For;
+            try require("(");
+            result.text = try name();
+            try require("in");
+            result.parts.add(try expression());
+            try require("..");
+            result.parts.add(try expression());
+            try require(")");
+            result.parts.add(try block());
+            return result;
+        }
+        if (skip("while"))
+        {
+            result.kind = .While;
+            result.parts.add(try condition());
+            result.parts.add(try block());
+            return result;
+        }
+        if (skip("return"))
+        {
+            result.parts.add(try expression());
+        }
+        else if (skip("discard"))
+        {
+            result.kind = .Discard;
+        }
+        else if (skip("break"))
+        {
+            result.kind = .Break;
+        }
+        else if (skip("continue"))
+        {
+            result.kind = .Continue;
+        }
+        else if (isAt("val") || isAt("var"))
+        {
+            result.kind = if (isAt("val")) Kind.Val else Kind.Var;
+            place += 1;
+            result.text = try name();
+            try require("=");
+            result.parts.add(try expression());
+        }
+        else if (token().kind == .Name && after().kind == .Name)
+        {
+            result.kind = .Typed;
+            result.parts.add(try readType());
+            result.text = try name();
+            try require("=");
+            result.parts.add(try expression());
+        }
+        else
+        {
+            result.kind = .Assignment;
+            result.parts.add(try postfix());
+            if (!isAt("=") && !isAt("+=") && !isAt("-=") && !isAt("*=") && !isAt("/="))
+            {
+                fail wrong("expected an assignment, found '{token().text}'");
+            }
+            result.text = token().text.clone();
+            place += 1;
+            result.parts.add(try expression());
+        }
+        try require(";");
+        return result;
+    }
+
+    Error!Node condition() var
+    {
+        try require("(");
+        val result = try expression();
+        try require(")");
+        return result;
+    }
+
+    Error!Node ifStatement() var
+    {
+        var result = node(.If);
+        try require("if");
+        result.parts.add(try condition());
+        result.parts.add(try block());
+        if (skip("else"))
+        {
+            result.parts.add(if (isAt("if")) try ifStatement() else try block());
+        }
+        return result;
+    }
+
+    // ----------------------------------------------------------------- values
+
+    Error!Node expression() var
+    {
+        depth += 1;
+        if (depth > 60)
+        {
+            fail wrong("this is too deep inside of other values");
+        }
+        val result = if (isAt("if")) try choice() else try binary(0);
+        depth -= 1;
+        return result;
+    }
+
+    Error!Node choice() var
+    {
+        var result = node(.Choice);
+        try require("if");
+        result.parts.add(try condition());
+        result.parts.add(try expression());
+        try require("else");
+        result.parts.add(try expression());
+        return result;
+    }
+
+    /// Operators that bind at least as much as this level.
+    Error!Node binary(int32 level) var
+    {
+        var result = try unary();
+        while (true)
+        {
+            val found = if (token().kind == .Sign) levelOf(token().text) else -1;
+            if (found < level)
+            {
+                return result;
+            }
+            var both = node(.Binary, token().text.clone());
+            place += 1;
+            both.parts.add(result);
+            both.parts.add(try binary(found + 1));
+            if (found == 2 && token().kind == .Sign && levelOf(token().text) == 2)
+            {
+                fail wrong("comparisons cannot follow each other");
+            }
+            result = both;
+        }
+    }
+
+    Error!Node unary() var
+    {
+        if (isAt("-") || isAt("!"))
+        {
+            var result = node(.Unary, token().text.clone());
+            place += 1;
+            result.parts.add(try unary());
+            return result;
+        }
+        return try postfix();
+    }
+
+    Error!Node postfix() var
+    {
+        var result = try atom();
+        while (true)
+        {
+            if (isAt("."))
+            {
+                var part = node(.Member);
+                place += 1;
+                part.text = try name();
+                part.parts.add(result);
+                result = part;
+            }
+            else if (isAt("("))
+            {
+                var call = node(.Call);
+                place += 1;
+                call.parts.add(result);
+                while (!skip(")"))
+                {
+                    if (call.parts.length > 1)
+                    {
+                        try require(",");
+                    }
+                    call.parts.add(try expression());
+                }
+                result = call;
+            }
+            else
+            {
+                return result;
+            }
+        }
+    }
+
+    Error!Node atom() var
+    {
+        val kind = switch (token().kind)
+        {
+            .Whole => Kind.Whole,
+            .Number => Kind.Number,
+            .Text => Kind.Text,
+            .Name => if (isAt("true")) Kind.True else if (isAt("false")) Kind.False else Kind.Name,
+            .Sign => if (isAt("(")) Kind.Block else return try nothingHere(),
+            .End => return try nothingHere(),
+        };
+        if (kind == .Block)
+        {
+            return try condition();
+        }
+        var result = node(kind, token().text.clone());
+        place += 1;
+        if (kind == .Name && isAt("{{"))
+        {
+            result.kind = .New;
+            place += 1;
+            while (!skip("}}"))
+            {
+                if (!result.parts.isEmpty)
+                {
+                    try require(",");
+                    if (skip("}}"))
+                    {
+                        break;
+                    }
+                }
+                var setting = node(.Setting);
+                setting.text = try name();
+                try require("=");
+                setting.parts.add(try expression());
+                result.parts.add(setting);
+            }
+        }
+        return result;
+    }
+
+    Error!Node nothingHere()
+    {
+        fail wrong("expected a value, found '{token().text}'");
+    }
+}
+
+/// How much an operator binds. Below 0 for everything else.
+int32 levelOf(str sign)
+{
+    return switch (sign)
+    {
+        "||" => 0,
+        "&&" => 1,
+        "==", "!=", "<", "<=", ">", ">=" => 2,
+        "+", "-" => 3,
+        "*", "/", "%" => 4,
+        else => -1,
+    };
+}

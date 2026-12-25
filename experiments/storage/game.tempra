@@ -1,0 +1,139 @@
+import std.console;
+import std.math;
+import std.time;
+import storage;
+import systems;
+import workers;
+
+struct Vector
+{
+    float32 x;
+    float32 y;
+    float32 z;
+
+    public Vector operator +(Vector other)
+    {
+        return Vector { x = x + other.x, y = y + other.y, z = z + other.z };
+    }
+
+    public Vector operator *(float32 factor)
+    {
+        return Vector { x = x * factor, y = y * factor, z = z * factor };
+    }
+}
+
+struct Place { Vector value; }
+struct Speed { Vector perSecond; }
+struct Health { float32 points; }
+struct Poison { float32 perSecond; }
+struct Spin { float32 angle; float32 perSecond; }
+
+systems.Schedule rules()
+{
+    var schedule = systems.Schedule {};
+    schedule.add("move", own (step, var Place place, Speed speed) =>
+    {
+        place.value += speed.perSecond * step.seconds;
+    });
+    schedule.add("poison", own (step, var Health health, Poison poison) =>
+    {
+        health.points -= poison.perSecond * step.seconds;
+    });
+    schedule.add("spin", own (step, var Spin spin) =>
+    {
+        for (_ in 0..20)
+        {
+            spin.angle = math.sin(spin.angle + spin.perSecond * step.seconds);
+        }
+    });
+    schedule.add("die", own (step, storage.ObjectId object, Health health) =>
+    {
+        if (health.points <= 0)
+        {
+            step.remove(object);
+        }
+    });
+    schedule.add("bounce", own (step, var Speed speed, Place place) =>
+    {
+        if (place.value.y > 100)
+        {
+            speed.perSecond.y = -speed.perSecond.y;
+        }
+    });
+    return schedule;
+}
+
+storage.World filled(int32 count)
+{
+    var world = storage.World {};
+    for (i in 0..count)
+    {
+        val f = cast<float32>(i % 100);
+        val place = Place { value = Vector { x = f, y = f, z = f } };
+        val speed = Speed { perSecond = Vector { x = 1, y = f, z = 2 } };
+        val object = world.add(place, speed, Spin { angle = f, perSecond = 1 });
+        if (i % 3 == 0)
+        {
+            world.give(object, Health { points = f });
+            world.give(object, Poison { perSecond = 10 });
+        }
+    }
+    return world;
+}
+
+float64 sumOf(var storage.World world)
+{
+    var float64 sum = 0;
+    world.forEach((Place place, Spin spin, storage.ObjectId object) =>
+    {
+        sum = sum * 0.999 + place.value.y + spin.angle + cast<float64>(object.index % 7);
+    });
+    return sum;
+}
+
+test "the same result with any number of threads"
+{
+    var List<float64> sums = [];
+    for (count in [1, 4])
+    {
+        var world = filled(30_000);
+        var team = workers.Workers(cast<usize>(count));
+        var schedule = rules();
+        for (_ in 0..20)
+        {
+            schedule.run(var world, var team, 0.1);
+        }
+        expect(world.objectCount < 30_000 && world.objectCount > 20_000);
+        sums.add(sumOf(var world));
+    }
+    expect(sums[0] == sums[1]);
+}
+
+void main()
+{
+    var schedule = rules();
+    for (i, stage in schedule.plan())
+    {
+        console.printLine("stage {i + 1}: {stage}");
+    }
+    for (count in [1, 2, 4])
+    {
+        var world = filled(300_000);
+        var team = workers.Workers(cast<usize>(count));
+        var least = 1e9;
+        for (_ in 0..15)
+        {
+            val watch = time.Stopwatch();
+            schedule.run(var world, var team, 0.01);
+            least = min(least, watch.elapsed().inMilliseconds());
+        }
+        console.printLine("{count} threads: {least:.2} ms");
+    }
+    var team = workers.Workers(4);
+    val watch = time.Stopwatch();
+    for (_ in 0..10_000)
+    {
+        team.forEachIndex(4, (_) => {});
+    }
+    console.printLine("one round of jobs: {watch.elapsed().inMilliseconds() / 10:.2} microseconds");
+}

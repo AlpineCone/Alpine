@@ -1,0 +1,85 @@
+// Game 6, Lantern Cave
+enum Item { Key(int door), Oil(float amount), Map }
+
+data Line
+{
+    string speaker;
+    string words;
+}
+
+object Hermit
+{
+    saved bool hasMet = false;
+    List<Line> hello = [
+        Line { speaker = "Hermit", words = "A light! It has been years." },
+        Line { speaker = "You", words = "Who are you?" },
+    ];
+
+    on use(Player player)
+    {
+        if (!hasMet)
+        {
+            for (line in hello)
+            {
+                dialog.show(line.speaker, line.words);
+                wait for dialog.closed;
+            }
+            hasMet = true;
+        }
+        if (player exists)
+        {
+            player.give(.Oil(20));
+        }
+    }
+}
+
+object Bat
+{
+    float sight = 6;
+    ?Player prey;
+
+    state Sleeping
+    {
+        on update
+        {
+            prey = nearest("Player", within: sight);
+            if (prey exists) { become Hunting; }
+        }
+    }
+
+    state Hunting
+    {
+        on start
+        {
+            play("screech.ogg");
+            wait 5;
+            become Sleeping;
+        }
+
+        on update
+        {
+            if (prey exists) { fly(toward: prey.position, speed: 4); }
+            else { become Sleeping; }
+        }
+    }
+}
+
+object Bag
+{
+    saved List<Item> items = [];
+
+    public void use(int index)
+    {
+        switch (items[index])
+        {
+            .Key(door) => { doors.open(door); items.removeAt(index); }
+            .Oil(amount) => lamp.fill(amount);
+            .Map => map.toggle();
+        }
+    }
+
+    int keys()
+    {
+        return items.count(item => item.isKey);
+    }
+}

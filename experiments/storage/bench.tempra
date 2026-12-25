@@ -1,0 +1,142 @@
+import storage;
+import std.console;
+import std.time;
+
+struct Vector
+{
+    float32 x;
+    float32 y;
+    float32 z;
+
+    public Vector operator +(Vector other)
+    {
+        return Vector { x = x + other.x, y = y + other.y, z = z + other.z };
+    }
+
+    public Vector operator *(float32 factor)
+    {
+        return Vector { x = x * factor, y = y * factor, z = z * factor };
+    }
+}
+
+struct Place
+{
+    Vector value;
+}
+
+struct Speed
+{
+    Vector perSecond;
+}
+
+struct Heavy
+{
+    float32 pull;
+}
+
+struct Health
+{
+    int32 points;
+}
+
+test "objects come and go"
+{
+    var world = storage.World {};
+    val still = world.add(Health { points = 5 });
+    val first = world.add(Place { value = Vector { x = 1, y = 0, z = 0 } }, Speed { perSecond = Vector { x = 2, y = 0, z = 0 } });
+    val second = world.add(Speed { perSecond = Vector { x = 3, y = 0, z = 0 } }, Place { value = Vector { x = 5, y = 0, z = 0 } });
+    world.forEach((var Place place, Speed speed) => { place.value = place.value + speed.perSecond * 2; });
+    expect((world.get<Place>(first) ?? return).value.x == 5);
+    expect((world.get<Place>(second) ?? return).value.x == 11);
+    expect(world.get<Place>(still) == null);
+    world.give(first, Health { points = 7 });
+    var sum = 0;
+    world.forEach((Health health) => { sum += health.points; });
+    expect(sum == 12);
+    world.take<Speed>(second);
+    world.forEach((var Place place, Speed speed) => { place.value.x = 0; });
+    expect((world.get<Place>(first) ?? return).value.x == 0);
+    expect((world.get<Place>(second) ?? return).value.x == 11);
+    world.remove(first);
+    expect(world.get<Place>(first) == null);
+    val third = world.add(Health { points = 1 });
+    expect(world.get<Health>(third) != null && world.get<Health>(first) == null);
+    expect(world.objectCount == 3);
+}
+
+float64 best(int32 rounds, void() work)
+{
+    var least = 1e9;
+    for (_ in 0..rounds)
+    {
+        val watch = time.Stopwatch();
+        work();
+        least = min(least, watch.elapsed().inMilliseconds());
+    }
+    return least;
+}
+
+void main()
+{
+    comptime val count = 1_000_000;
+    var world = storage.World {};
+    var List<storage.ObjectId> all = [];
+    val making = best(1, () =>
+    {
+        for (i in 0..count)
+        {
+            val f = cast<float32>(i % 1000);
+            val place = Place { value = Vector { x = f, y = f, z = f } };
+            val speed = Speed { perSecond = Vector { x = 1, y = f, z = 2 } };
+            all.add(if (i % 2 == 0) world.add(place, speed) else world.add(place, speed, Heavy { pull = 1 }));
+        }
+    });
+    console.printLine("make            {making:.3} ms");
+    float32 seconds = 0.01;
+    val moving = best(50, () =>
+    {
+        world.forEach((var Place place, Speed speed) => { place.value = place.value + speed.perSecond * seconds; });
+    });
+    console.printLine("move            {moving:.3} ms");
+    val falling = best(50, () =>
+    {
+        world.forEach((var Place place, var Speed speed, Heavy heavy) =>
+        {
+            speed.perSecond.y -= heavy.pull * seconds;
+            if (place.value.y < 0)
+            {
+                place.value.y = 0;
+                speed.perSecond.y = -speed.perSecond.y;
+            }
+        });
+    });
+    console.printLine("fall (half)     {falling:.3} ms");
+    var float32 sum = 0;
+    val looking = best(5, () =>
+    {
+        var int64 index = 7;
+        for (_ in 0..count)
+        {
+            index = (index * 7919 + 13) % count;
+            sum += (world.get<Place>(all[cast<usize>(index)]) ?? continue).value.x;
+        }
+    });
+    console.printLine("look up         {looking:.3} ms");
+    val changing = best(1, () =>
+    {
+        for (i in 0..count / 10)
+        {
+            world.give(all[i], Health { points = i });
+        }
+    });
+    console.printLine("give to a tenth {changing:.3} ms");
+    val removing = best(1, () =>
+    {
+        for (each in all)
+        {
+            world.remove(each);
+        }
+    });
+    console.printLine("remove          {removing:.3} ms");
+    console.printLine("{sum > 0} {world.objectCount}");
+}

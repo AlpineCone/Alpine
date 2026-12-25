@@ -1,0 +1,121 @@
+// The tree of a script. It has everything that the text has, comments as well, so the text can
+// be written again from it.
+
+public enum Kind
+{
+    // Declarations
+    File,
+    Import, // The text is the path, and a word the other name.
+    Object,
+    Data,
+    Enum,
+    Material,
+    Effect,
+    Pass,
+    State,
+    Constant, // A value.
+    Case, // Parameters.
+    Field, // A type, and a value if it has one. The words are `shared` and so on.
+    Function, // The type of the result, the parameters and a block.
+    Handler, // Parameters and a block. The text is what happens, such as `hit`.
+    Event, // Parameters.
+    Request, // Parameters and a block.
+    Needs, // The words are the components.
+    Parameter, // A type, and a value if it has one.
+    Type, // The types in `<...>`.
+    Maybe, // The type behind the `?`.
+
+    // Statements
+    Block,
+    Val, // A value.
+    Var, // A value.
+    Typed, // A type and a value.
+    Assignment, // A place and a value. The text is the operator.
+    Do, // A call.
+    If, // A condition, a block, and a block or another `if` if it has an `else`.
+    For, // A list, or the first number and the end. Then a block. The words are the names.
+    While, // A condition and a block.
+    Every, // The seconds and a block.
+    Switch, // A value and the branches.
+    Branch, // The patterns, and then a block or a call. Without a pattern it is the `else`.
+    Pattern, // The text is the case, and the words are the names for its data.
+    Wait, // The seconds.
+    WaitUntil, // A condition.
+    WaitFor, // An event.
+    Become, // The text is the state.
+    Return, // Maybe a value.
+    Break,
+    Continue,
+    Discard,
+
+    // Values
+    Whole,
+    Number,
+    Text, // As it is written, without the quotes.
+    Format, // Texts and values in turns.
+    True,
+    False,
+    Null,
+    Name,
+    Dot, // The text is the case of an enum, whose name is left out.
+    Member, // A value.
+    MaybeMember, // A value.
+    Call, // What is called, and the arguments.
+    Named, // An argument with its name.
+    Item, // A list and an index.
+    New, // The settings.
+    Setting, // A value.
+    Unary, // A value.
+    Binary, // Two values.
+    Exists, // A value.
+    Choice, // A condition and two values.
+    Short, // What it returns. The words are the parameters.
+    List, // The items.
+}
+
+public struct Node
+{
+    public Kind kind;
+    public string text = "";
+    public uint32 line = 0;
+    public List<string> words = [];
+    public List<Node> parts = [];
+
+    public uint32 id = 0; ///< The number of its node in the editor, which stays when the text changes.
+
+    // What the text looks like
+    public List<string> before = []; ///< Comments in the lines above.
+    public string after = ""; ///< The comment at the end of the line.
+    public List<string> tail = []; ///< Comments after everything inside of this.
+    public bool hasGap = false; ///< Whether an empty line is above.
+    public bool isBroken = false; ///< Whether every item has a line of its own.
+    public uint32 brackets = 0; ///< How many pairs of parentheses are around it that could be left out.
+}
+
+/// How much a value binds. A value inside of another one that binds more needs parentheses.
+public int32 levelOf(Node node)
+{
+    return switch (node.kind)
+    {
+        .Choice, .Short => 0,
+        .Binary => levelOfSign(node.text),
+        .Exists => 4,
+        .Unary => 7,
+        else => 8,
+    };
+}
+
+/// The same for an operator. Below 0 for everything else.
+public int32 levelOfSign(str sign)
+{
+    return switch (sign)
+    {
+        "??" => 1,
+        "||" => 2,
+        "&&" => 3,
+        "==", "!=", "<", "<=", ">", ">=" => 4,
+        "+", "-" => 5,
+        "*", "/", "%" => 6,
+        else => -1,
+    };
+}
