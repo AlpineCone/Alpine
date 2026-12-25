@@ -86,7 +86,11 @@ public struct Sounds
         val spec = sdl.SDL_AudioSpec { format = sdl.SDL_AUDIO_F32LE, channels = 1, freq = samplesPerSecond };
         raw *var Mixer place = &var *mixer;
         raw void(?raw *var void, ?raw *var void, int32, int32) listener = give;
-        stream = unsafe sdl.SDL_OpenAudioDeviceStream(sdl.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, bitCast<sdl.SDL_AudioStreamCallback>(listener), bitCast<raw *var void>(place));
+        unsafe
+        {
+            val callback = bitCast<sdl.SDL_AudioStreamCallback>(listener);
+            stream = sdl.SDL_OpenAudioDeviceStream(sdl.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, callback, bitCast<raw *var void>(place));
+        }
         if (stream != null)
         {
             _ = sdl.SDL_ResumeAudioStreamDevice(stream);
@@ -132,7 +136,15 @@ public struct Sounds
                 best = i;
             }
         }
-        mixer.voices[best] = Playing { sound = sound.number, turn = turns, isOn = true, repeats = repeats, volume = volume, heard = if (repeats) 0 else volume };
+        mixer.voices[best] = Playing
+        {
+            sound = sound.number,
+            turn = turns,
+            isOn = true,
+            repeats = repeats,
+            volume = volume,
+            heard = if (repeats) 0 else volume,
+        };
         return Voice { index = best, turn = turns };
     }
 

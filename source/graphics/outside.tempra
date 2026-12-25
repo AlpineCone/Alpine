@@ -9,7 +9,6 @@ unsafe import c "sdl.h" as sdl;
 extern "C"
 {
     void alpineStart(?raw *var void layer);
-    bool alpineIsReady();
     uint32 alpineAddShader(raw *uint8 code, usize length, raw *uint32 blockSizes, uint32 blocks, uint32 textures);
     uint32 alpineAddTexture(uint32 width, uint32 height, raw *uint8 points);
     void alpineSend(raw *uint8 numbers, usize length);
@@ -42,11 +41,6 @@ public struct Outside : backend.Backend
         }
     }
 
-    public bool isReady()
-    {
-        return unsafe alpineIsReady();
-    }
-
     public uint32 addShader(program.Program shader) var
     {
         val code = codeOf(shader);
@@ -56,7 +50,8 @@ public struct Outside : backend.Backend
             sizes[i] = cast<uint32>(block.size);
         }
         val bytes = code.view().bytes();
-        return unsafe alpineAddShader(bytes.pointer, bytes.length, &sizes[0], cast<uint32>(shader.blocks.length), cast<uint32>(shader.textures.length));
+        val blocks = cast<uint32>(shader.blocks.length);
+        return unsafe alpineAddShader(bytes.pointer, bytes.length, &sizes[0], blocks, cast<uint32>(shader.textures.length));
     }
 
     string codeOf(program.Program shader)
@@ -95,7 +90,9 @@ public struct Outside : backend.Backend
         {
             alpineSend(picture.numbers.view().pointer, picture.numbers.length);
             alpineSetSky(sky.r, sky.g, sky.b, sky.a);
-            return alpineShow(picture.width, picture.height, picture.draws.view().pointer, picture.draws.length, picture.textures.view().pointer, points);
+            val draws = picture.draws.view();
+            val textures = picture.textures.view();
+            return alpineShow(picture.width, picture.height, draws.pointer, draws.length, textures.pointer, points);
         }
     }
 }

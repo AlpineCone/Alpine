@@ -90,7 +90,8 @@ public program.Block copyOf(program.Block block)
     var result = program.Block { name = block.name.clone(), size = block.size };
     for (i, field in block.fields)
     {
-        result.fields.add(program.Field { name = field.name.clone(), form = field.form, value = if (field.value == null) null else field.value.clone() });
+        val value = if (field.value == null) null else field.value.clone();
+        result.fields.add(program.Field { name = field.name.clone(), form = field.form, value = value });
         result.offsets.add(block.offsets[i]);
     }
     return result;

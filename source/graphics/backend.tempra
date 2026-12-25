@@ -39,9 +39,6 @@ public struct Photo
 
 public interface Backend
 {
-    /// A browser asks for the graphics card and goes on meanwhile. Nothing else may be called before.
-    bool isReady();
-
     /// Makes a shader ready to draw with, and returns its number.
     uint32 addShader(program.Program shader) var;
 

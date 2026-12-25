@@ -92,6 +92,10 @@ struct Running
         {
             return complain("the window cannot be opened");
         }
+        comptime if (target.system == .Web)
+        {
+            _ = sdl.SDL_SetWindowFillDocument(window, true);
+        }
         app = new App { graphics = graphics.Graphics(window), sounds = sound.Sounds() };
         return sdl.SDL_APP_CONTINUE;
     }
@@ -110,10 +114,6 @@ struct Running
             return sdl.SDL_APP_FAILURE;
         }
         val it = &var *app;
-        if (!it.graphics.isReady())
-        {
-            return sdl.SDL_APP_CONTINUE;
-        }
         val now = sdl.SDL_GetTicksNS();
         if (!hasStarted)
         {

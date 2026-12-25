@@ -136,11 +136,6 @@ public struct Graphics
         }
     }
 
-    internal bool isReady()
-    {
-        return system.isReady();
-    }
-
     /// Width of the window divided by its height.
     public float32 shape => cast<float32>(picture.width) / cast<float32>(max(picture.height, 1));
 

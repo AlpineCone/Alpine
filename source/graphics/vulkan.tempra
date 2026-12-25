@@ -574,11 +574,6 @@ public struct Vulkan : backend.Backend
 
     // --------------------------------------------------------------- drawing
 
-    public bool isReady()
-    {
-        return true;
-    }
-
     public uint32 addShader(program.Program shader) var
     {
         val code = spirv.vulkanCode(shader);

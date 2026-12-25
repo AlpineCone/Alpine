@@ -9,6 +9,12 @@ import std.console;
 import std.files;
 import std.math;
 
+extern "C"
+{
+    bool wantsPhoto(); // The one in page.js, as the next one.
+    void sendPhoto(raw *uint8 bytes, usize length);
+}
+
 struct Scene : app.Game
 {
     ?string pictureFile;
@@ -109,9 +115,16 @@ struct Scene : app.Game
                 bytes.add(each);
             }
         }
-        files.writeBytes(name, bytes) catch (error)
+        comptime if (target.system == .Web)
         {
-            console.printErrorLine("{name}: {error}");
+            unsafe sendPhoto(bytes.view().pointer, bytes.length);
+        }
+        else
+        {
+            files.writeBytes(name, bytes) catch (error)
+            {
+                console.printErrorLine("{name}: {error}");
+            }
         }
     }
 }
@@ -183,6 +196,14 @@ List<float32> blow()
 /// `scene` shows the hills. `scene picture.ppm` saves the picture after a second, and ends.
 int32 main([]string arguments)
 {
-    val file = if (arguments.length > 0) arguments[0].clone() else null;
+    var ?string file = null;
+    comptime if (target.system == .Web)
+    {
+        file = if (unsafe wantsPhoto()) string("photo") else null;
+    }
+    else
+    {
+        file = if (arguments.length > 0) arguments[0].clone() else null;
+    }
     return app.run(app.Settings { title = "Alpine", isTest = file != null }, new Scene { pictureFile = file });
 }

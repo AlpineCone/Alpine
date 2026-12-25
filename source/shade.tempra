@@ -4,16 +4,15 @@
 //
 // That writes out/snow.wgsl for browsers, out/snow.metal, and out/snow.spv for Vulkan.
 
-import shading.check;
 import shading.compile;
 import shading.program;
+import shading.spirv;
+import shading.syntax;
+import shading.text;
 import std.console;
 import std.files;
 import std.json;
-import shading.spirv;
 import std.processes;
-import shading.syntax;
-import shading.text;
 
 !void main([]string arguments)
 {
@@ -23,18 +22,21 @@ import shading.text;
         processes.exit(2);
     }
     val target = &arguments[arguments.length - 1];
-    var List<syntax.Node> trees = [];
-    for (file in arguments[..arguments.length - 1])
+    val names = arguments[..arguments.length - 1];
+    var List<string> texts = [];
+    for (name in names)
     {
-        val content = try files.readText(file);
-        trees.add(syntax.read(file, content) catch (error)
-        {
-            stop(error);
-        });
+        texts.add(try files.readText(name));
     }
-    val shader = check.check(trees) catch (error)
+    var List<compile.File> sources = [];
+    for (i, name in names)
     {
-        stop(error);
+        sources.add(compile.File { name = name, text = texts[i] });
+    }
+    val shader = compile.compile(sources) catch (error)
+    {
+        console.printErrorLine("{error.describe()}");
+        processes.exit(1);
     };
     try files.writeText("{*target}.wgsl", text.webText(shader));
     try files.writeText("{*target}.metal", text.metalText(shader));
@@ -63,12 +65,6 @@ import shading.text;
         blocks.add(Block { name = block.name.clone(), size = block.size, fields = fields });
     }
     try files.writeText("{*target}.json", json.write(blocks, 2));
-}
-
-never stop(syntax.Error error)
-{
-    console.printErrorLine("{error.describe()}");
-    processes.exit(1);
 }
 
 /// What the program has to know to send its numbers.

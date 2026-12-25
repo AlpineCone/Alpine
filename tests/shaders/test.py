@@ -9,7 +9,10 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = pathlib.Path(__file__).parent
+ROOT = pathlib.Path(__file__).resolve().parent
+ENGINE = ROOT.parent.parent
+SCENE = ENGINE / "tests" / "scene" / "source"
+SAMPLES = {"snow": SCENE / "snow.ridge", "everything": ROOT / "samples" / "everything.ridge"}
 OUT = ROOT / "out"
 BODY = "material Wrong {{ Color tint = \"#FFFFFF\"; Texture tracks; {} Surface surface(Point point) {{ {} return Surface {{ color = tint }}; }} }}"
 MISTAKES = {
@@ -39,20 +42,20 @@ def main():
     OUT.mkdir(exist_ok=True)
     (ROOT / "compiled").mkdir(exist_ok=True)
     shade = OUT / "shade"
-    run(tempra, "build", "-O2", "-o", shade, ROOT / "source" / "shade.tempra")
+    run(tempra, "build", "-O2", "-o", shade, ENGINE / "source" / "shade.tempra")
     run(tempra, "build", "--dynamic", "-o", OUT / "vulkan", ROOT / "hosts" / "vulkan.tempra", "-lvulkan")
     problems = 0
     with tempfile.TemporaryDirectory() as folder:
         path = pathlib.Path(folder, "wrong.ridge")
         for (functions, steps), wanted in MISTAKES.items():
             path.write_text(BODY.format(functions, steps))
-            command = [shade, "library.ridge", "forward.ridge", path, folder + "/out"]
+            command = [shade, SCENE / "forward.ridge", path, folder + "/out"]
             found = subprocess.run(command, cwd=ROOT / "samples", capture_output=True, text=True)
             if found.returncode != 1 or wanted not in found.stderr:
                 problems += 1
                 print(f"{functions}{steps}\n    expected: {wanted}\n    found: {found.stderr.strip()}")
-    for name in ["snow", "everything"]:
-        run(shade, "library.ridge", "forward.ridge", f"{name}.ridge", OUT / name)
+    for name, sample in SAMPLES.items():
+        run(shade, SCENE / "forward.ridge", sample, OUT / name)
         run("spirv-val", "--target-env", "vulkan1.1", OUT / f"{name}.spv")
         run(sys.executable, "scene.py", OUT / name)
         run("node", ROOT / "hosts" / "web.js", OUT / name, OUT / f"{name}-web.rgba")

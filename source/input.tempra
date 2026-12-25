@@ -3,14 +3,14 @@
 unsafe import c "graphics/sdl.h" as sdl;
 
 /// Places on the keyboard, named after what an American one has there. So `W`, `A`, `S` and `D`
-/// are next to each other everywhere.
+/// are next to each other everywhere. `Command` is the key with the sign of Windows elsewhere.
 public enum Key
 {
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
     Number1, Number2, Number3, Number4, Number5, Number6, Number7, Number8, Number9, Number0,
     Enter, Escape, Backspace, Tab, Space,
     Right, Left, Down, Up,
-    LeftControl, LeftShift, LeftAlt, RightControl, RightShift, RightAlt,
+    LeftControl, LeftShift, LeftAlt, LeftCommand, RightControl, RightShift, RightAlt, RightCommand,
 }
 
 /// SDL's number for a key, which is the one that keyboards send through USB.

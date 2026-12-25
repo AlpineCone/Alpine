@@ -6,13 +6,16 @@ Project project = Project
     name = "alpine",
     // tempra vendor https://github.com/AlpineCone/TempraPackages main sdl
     packages = [Package { name = "sdl", path = "libraries/sdl" }],
-    outputs = [Output { name = "shade", source = "source/shade.tempra" }],
+    outputs = [
+        Output { name = "alpine", kind = .StaticLibrary },
+        Output { name = "shade", source = "source/shade.tempra" }, // Compiles shaders for looking at them.
+    ],
     files = findFiles(target.system),
     includeFolders = ["native/include"],
-    // The parts of SDL that games do without. Alpine draws by itself.
+    // The parts of SDL that games do without. Each game has to say this for itself.
     definitions = [
-        "SDL_NO_CAMERA", "SDL_NO_DIRECT3D9", "SDL_NO_DIRECT3D11", "SDL_NO_DIRECT3D12", "SDL_NO_GPU", "SDL_NO_OPENGL",
-        "SDL_NO_OPENGLES", "SDL_NO_OPENVR", "SDL_NO_STEAM", "SDL_NO_TRAY",
+        "SDL_NO_CAMERA", "SDL_NO_GPU", "SDL_NO_KMSDRM", "SDL_NO_OPENGL", "SDL_NO_OPENGLES", "SDL_NO_OPENVR", "SDL_NO_RENDER",
+        "SDL_NO_STEAM", "SDL_NO_TRAY",
     ],
 };
 
